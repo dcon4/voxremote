@@ -13,21 +13,23 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.input.KeyboardType
@@ -35,18 +37,22 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import dev.minios.ocremote.R
 import dev.minios.ocremote.data.repository.LocalServerManager
+import dev.minios.ocremote.domain.model.AppAccentColor
+import dev.minios.ocremote.domain.model.AppPalette
 import dev.minios.ocremote.domain.model.SessionCategory
-import dev.minios.ocremote.ui.components.AppDialog
+import dev.minios.ocremote.ui.components.AppPrimaryButton
+import dev.minios.ocremote.ui.components.AppSettingsDialog
+import dev.minios.ocremote.ui.components.AppSettingsDialogLayout
+import dev.minios.ocremote.ui.components.AppSettingsPickerDialog
+import dev.minios.ocremote.ui.components.WebOpeningPreferenceDialog
+import dev.minios.ocremote.ui.components.label
 import dev.minios.ocremote.ui.components.AppHaptics
 import dev.minios.ocremote.ui.components.AppHapticConfig
 import dev.minios.ocremote.ui.components.AppDialogActions
-import dev.minios.ocremote.ui.components.AppPrimaryButton
 import dev.minios.ocremote.ui.components.AppSecondaryButton
 import dev.minios.ocremote.ui.components.isAmoledTheme
-import dev.minios.ocremote.ui.components.AppPickerItemShape
 import dev.minios.ocremote.ui.components.appPopupBorder
 import dev.minios.ocremote.ui.components.appPopupContainerColor
-import dev.minios.ocremote.ui.components.appSelectedItemColor
 import dev.minios.ocremote.ui.components.SessionCategoryColorKeys
 import dev.minios.ocremote.ui.components.SessionCategoryIconKeys
 import dev.minios.ocremote.ui.components.sessionCategoryColor
@@ -54,6 +60,8 @@ import dev.minios.ocremote.ui.components.sessionCategoryIcon
 import dev.minios.ocremote.data.repository.SyncStatus
 import dev.minios.ocremote.voice.TtsEngineInfo
 import dev.minios.ocremote.voice.VoiceController
+import dev.minios.ocremote.ui.theme.accentSwatchColor
+import dev.minios.ocremote.ui.theme.paletteSwatchColor
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -67,11 +75,27 @@ fun SettingsScreen(
     showTopBar: Boolean = true,
     onNavigateToDiagnostics: () -> Unit = {},
     onNavigateToSync: () -> Unit = {},
-    viewModel: SettingsViewModel = hiltViewModel()
+    viewModel: SettingsViewModel = hiltViewModel(),
+    onNavigateToVoice: () -> Unit = {},
 ) {
     val currentLanguage by viewModel.appLanguage.collectAsState()
+    val webOpeningPreference by viewModel.webOpeningPreference.collectAsState()
+    val additionalApiFeatures by viewModel.additionalApiFeatures.collectAsState()
     val currentTheme by viewModel.appTheme.collectAsState()
     val dynamicColor by viewModel.dynamicColor.collectAsState()
+    val accentColor by viewModel.accentColor.collectAsState()
+    val palette by viewModel.palette.collectAsState()
+    val interfaceColors = InterfaceColorChoice(
+        palette = palette,
+        accentColor = if (palette == AppPalette.DEFAULT) accentColor else AppAccentColor.DEFAULT,
+    )
+    val usesWallpaper = dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    val paletteDark = palette.isDark.takeUnless { usesWallpaper }
+    val displayedTheme = when (paletteDark) {
+        true -> "dark"
+        false -> "light"
+        null -> currentTheme
+    }
     val chatFontSize by viewModel.chatFontSize.collectAsState()
     val notificationsEnabled by viewModel.notificationsEnabled.collectAsState()
 
@@ -80,6 +104,7 @@ fun SettingsScreen(
     val recentDirectoryCount by viewModel.recentDirectoryCount.collectAsState()
     val codeWordWrap by viewModel.codeWordWrap.collectAsState()
     val confirmBeforeSend by viewModel.confirmBeforeSend.collectAsState()
+    val dictationToggleMode by viewModel.dictationToggleMode.collectAsState()
     val amoledDark by viewModel.amoledDark.collectAsState()
     val compactMessages by viewModel.compactMessages.collectAsState()
     val collapseTools by viewModel.collapseTools.collectAsState()
@@ -115,7 +140,12 @@ fun SettingsScreen(
     val hasSyncConflict = syncState.status == SyncStatus.CONFLICT
 
     var showLanguageDialog by remember { mutableStateOf(false) }
+    var showWebOpeningDialog by remember { mutableStateOf(false) }
+    var savingWebOpening by remember { mutableStateOf(false) }
+    var webOpeningSaveFailed by remember { mutableStateOf(false) }
     var showThemeDialog by remember { mutableStateOf(false) }
+    var showInterfaceColorsDialog by remember(usesWallpaper) { mutableStateOf(false) }
+    var interfaceColorsSaveFailed by remember { mutableStateOf(false) }
     var showFontSizeDialog by remember { mutableStateOf(false) }
     var showMessageCountDialog by remember { mutableStateOf(false) }
     var showMessageHistoryResponseLimitDialog by remember { mutableStateOf(false) }
@@ -174,6 +204,13 @@ fun SettingsScreen(
             // ======== General ========
             SectionHeader(stringResource(R.string.settings_section_general))
 
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.voice_title)) },
+                supportingContent = { Text(stringResource(R.string.voice_description)) },
+                leadingContent = { Icon(Lucide.Mic, contentDescription = null) },
+                modifier = Modifier.clickable(onClick = onNavigateToVoice),
+            )
+
             // Language
             ListItem(
                 headlineContent = { Text(stringResource(R.string.settings_language)) },
@@ -182,6 +219,13 @@ fun SettingsScreen(
                     Icon(Lucide.Languages, contentDescription = null)
                 },
                 modifier = Modifier.clickable { showLanguageDialog = true }
+            )
+
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_web_opening)) },
+                supportingContent = { Text(stringResource(webOpeningPreference.label())) },
+                leadingContent = { Icon(Lucide.Globe, contentDescription = null) },
+                modifier = Modifier.clickable { webOpeningSaveFailed = false; showWebOpeningDialog = true },
             )
 
             ListItem(
@@ -214,6 +258,14 @@ fun SettingsScreen(
                 },
                 leadingContent = { Icon(Lucide.Folder, contentDescription = null) },
                 modifier = Modifier.clickable { showRecentDirectoryCountDialog = true },
+            )
+
+            val openFileTransfers = dev.minios.ocremote.ui.components.LocalOpenFileTransfers.current
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.global_transfers_channel)) },
+                supportingContent = { Text(stringResource(R.string.global_transfers_settings_desc)) },
+                leadingContent = { Icon(Lucide.FolderDown, contentDescription = null) },
+                modifier = Modifier.clickable(onClick = openFileTransfers),
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
@@ -308,10 +360,10 @@ fun SettingsScreen(
             // Theme
             ListItem(
                 headlineContent = { Text(stringResource(R.string.settings_theme)) },
-                supportingContent = { Text(getThemeDisplayName(currentTheme)) },
+                supportingContent = { Text(getThemeDisplayName(displayedTheme)) },
                 leadingContent = {
                     Icon(
-                        imageVector = when (currentTheme) {
+                        imageVector = when (displayedTheme) {
                             "light" -> Lucide.Sun
                             "dark" -> Lucide.Moon
                             else -> Lucide.SunMoon
@@ -319,7 +371,35 @@ fun SettingsScreen(
                         contentDescription = null,
                     )
                 },
-                modifier = Modifier.clickable { showThemeDialog = true }
+                modifier = Modifier.alpha(if (paletteDark != null) 0.55f else 1f)
+                    .clickable(enabled = paletteDark == null) { showThemeDialog = true }
+            )
+
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_color_palette)) },
+                supportingContent = {
+                    Column {
+                        Text(
+                            stringResource(
+                                if (usesWallpaper) R.string.settings_dynamic_color_desc else interfaceColors.labelResource(),
+                            ),
+                        )
+                        if (interfaceColorsSaveFailed) {
+                            Text(
+                                stringResource(R.string.error_unknown),
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                },
+                leadingContent = { Icon(Lucide.Palette, contentDescription = null) },
+                trailingContent = { ColorSwatch(MaterialTheme.colorScheme.primary) },
+                modifier = Modifier.alpha(if (usesWallpaper) 0.55f else 1f)
+                    .clickable(enabled = !usesWallpaper, role = Role.Button) {
+                        interfaceColorsSaveFailed = false
+                        showInterfaceColorsDialog = true
+                    },
             )
 
             // Dynamic colors (only on Android 12+)
@@ -539,6 +619,20 @@ fun SettingsScreen(
                     )
                 },
                 modifier = Modifier.clickable { viewModel.setConfirmBeforeSend(!confirmBeforeSend) }
+            )
+
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_dictation_toggle_mode)) },
+                supportingContent = { Text(stringResource(R.string.settings_dictation_toggle_mode_desc)) },
+                leadingContent = { Icon(Lucide.Mic, contentDescription = null) },
+                trailingContent = {
+                    Switch(
+                        checked = dictationToggleMode,
+                        onCheckedChange = viewModel::setDictationToggleMode,
+                        colors = switchColors,
+                    )
+                },
+                modifier = Modifier.clickable { viewModel.setDictationToggleMode(!dictationToggleMode) },
             )
 
             // Haptic feedback
@@ -779,6 +873,7 @@ fun SettingsScreen(
             // ======== Advanced ========
             SectionHeader(stringResource(R.string.settings_section_advanced))
 
+            if (dev.minios.ocremote.distribution.DistributionPolicy.LOCAL_RUNTIME) {
             ListItem(
                 headlineContent = { Text(stringResource(R.string.settings_local_runtime)) },
                 supportingContent = { Text(stringResource(R.string.settings_local_runtime_desc)) },
@@ -795,13 +890,25 @@ fun SettingsScreen(
                 modifier = Modifier.clickable { viewModel.setShowLocalRuntime(!showLocalRuntime) },
             )
 
+
+            }
+
+            ListItem(
+                headlineContent = { Text(stringResource(R.string.settings_additional_api_features)) },
+                supportingContent = { Text(stringResource(R.string.settings_additional_api_features_desc)) },
+                leadingContent = { Icon(Lucide.SlidersHorizontal, contentDescription = null) },
+                trailingContent = {
+                    Switch(additionalApiFeatures, viewModel::setAdditionalApiFeatures, colors = switchColors)
+                },
+                modifier = Modifier.clickable { viewModel.setAdditionalApiFeatures(!additionalApiFeatures) },
+            )
+
             ListItem(
                 headlineContent = { Text(stringResource(R.string.diagnostics_title)) },
                 supportingContent = { Text(stringResource(R.string.diagnostics_settings_desc)) },
                 leadingContent = { Icon(Lucide.Bug, contentDescription = null) },
                 modifier = Modifier.clickable(onClick = onNavigateToDiagnostics),
             )
-
         }
 
         if (showThemeDialog) {
@@ -812,6 +919,17 @@ fun SettingsScreen(
                     showThemeDialog = false
                 },
                 onDismiss = { showThemeDialog = false }
+            )
+        }
+
+        if (showInterfaceColorsDialog && !usesWallpaper) {
+            InterfaceColorPickerDialog(
+                currentChoice = interfaceColors,
+                onSelect = { choice ->
+                    showInterfaceColorsDialog = false
+                    viewModel.setInterfaceColors(choice.palette, choice.accentColor) { interfaceColorsSaveFailed = true }
+                },
+                onDismiss = { showInterfaceColorsDialog = false },
             )
         }
 
@@ -904,6 +1022,24 @@ fun SettingsScreen(
             )
         }
 
+        if (showWebOpeningDialog) {
+            WebOpeningPreferenceDialog(
+                current = webOpeningPreference,
+                onSelected = { preference ->
+                    savingWebOpening = true
+                    webOpeningSaveFailed = false
+                    viewModel.setWebOpeningPreference(preference) { saved ->
+                        savingWebOpening = false
+                        webOpeningSaveFailed = !saved
+                        if (saved) showWebOpeningDialog = false
+                    }
+                },
+                onDismiss = { showWebOpeningDialog = false },
+                busy = savingWebOpening,
+                failed = webOpeningSaveFailed,
+            )
+        }
+
         if (showImageMaxSideDialog) {
             ImageCompressionMaxSideDialog(
                 currentMaxSide = imageAttachmentMaxLongSide,
@@ -983,31 +1119,49 @@ internal fun SessionCategoriesDialog(
         icon = category?.icon ?: SessionCategoryIconKeys.first()
         editing = true
     }
+    val saveCategory = {
+        if (editing && name.isNotBlank()) {
+            editing = false
+            onSave(editingId, name, color, icon)
+        }
+    }
+    val back = { if (editing) editing = false else onDismiss() }
 
-    AppDialog(
-        onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth(),
+    AppSettingsDialogLayout(
+        title = stringResource(if (editing) R.string.settings_category_edit else R.string.settings_session_categories),
+        onDismissRequest = back,
+        modalClose = onDismiss.takeUnless { editing },
+        actions = {
+            if (editing) {
+                AppDialogActions(
+                    dismissText = stringResource(R.string.cancel),
+                    confirmText = stringResource(R.string.settings_category_save),
+                    onDismiss = back,
+                    onConfirm = saveCategory,
+                    confirmEnabled = name.isNotBlank(),
+                )
+            } else {
+                AppPrimaryButton(onClick = { edit(null) }) {
+                    Text(stringResource(R.string.settings_category_add))
+                }
+            }
+        },
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(24.dp),
+                .weight(1f, fill = false)
+                .verticalScroll(key(editing) { rememberScrollState() })
+                .padding(horizontal = 24.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text(
-                text = stringResource(
-                    if (editing) R.string.settings_category_edit else R.string.settings_session_categories
-                ),
-                style = MaterialTheme.typography.titleMedium,
-            )
-
             if (editing) {
-                OutlinedTextField(
+                dev.minios.ocremote.ui.components.HardwareSubmitTextField(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text(stringResource(R.string.settings_category_name)) },
-                    singleLine = true,
+                    submitEnabled = name.isNotBlank(),
+                    onSubmit = saveCategory,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
@@ -1071,17 +1225,6 @@ internal fun SessionCategoriesDialog(
                         }
                     }
                 }
-
-                AppDialogActions(
-                    dismissText = stringResource(R.string.cancel),
-                    confirmText = stringResource(R.string.settings_category_save),
-                    onDismiss = { editing = false },
-                    onConfirm = {
-                        onSave(editingId, name, color, icon)
-                        editing = false
-                    },
-                    confirmEnabled = name.isNotBlank(),
-                )
             } else {
                 if (categories.isEmpty()) {
                     Text(
@@ -1090,49 +1233,35 @@ internal fun SessionCategoriesDialog(
                         modifier = Modifier.padding(vertical = 12.dp),
                     )
                 } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 420.dp)
-                            .verticalScroll(rememberScrollState()),
-                    ) {
-                        categories.forEach { category ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { edit(category) }
-                                    .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+                    categories.forEach { category ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { edit(category) }
+                                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = sessionCategoryIcon(category.icon),
+                                contentDescription = null,
+                                tint = sessionCategoryColor(category.color),
+                            )
+                            Text(
+                                text = category.name,
+                                modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
+                                style = MaterialTheme.typography.bodyLarge,
+                            )
+                            IconButton(onClick = { onDelete(category.id) }) {
                                 Icon(
-                                    imageVector = sessionCategoryIcon(category.icon),
-                                    contentDescription = null,
-                                    tint = sessionCategoryColor(category.color),
+                                    Lucide.Trash2,
+                                    contentDescription = stringResource(R.string.settings_category_delete),
+                                    tint = MaterialTheme.colorScheme.error,
                                 )
-                                Text(
-                                    text = category.name,
-                                    modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                )
-                                IconButton(onClick = { onDelete(category.id) }) {
-                                    Icon(
-                                        Lucide.Trash2,
-                                        contentDescription = stringResource(R.string.settings_category_delete),
-                                        tint = MaterialTheme.colorScheme.error,
-                                    )
-                                }
                             }
                         }
                     }
                 }
-
-                AppDialogActions(
-                    dismissText = stringResource(R.string.close),
-                    confirmText = stringResource(R.string.settings_category_add),
-                    onDismiss = onDismiss,
-                    onConfirm = { edit(null) },
-                )
             }
         }
     }
@@ -1158,6 +1287,7 @@ private fun SectionHeader(title: String) {
 @Composable
 internal fun LocalServerLaunchOptionsDialog(
     enabled: Boolean,
+    v2: Boolean = false,
     proxyUrl: String,
     noProxyList: String,
     allowLanAccess: Boolean,
@@ -1197,10 +1327,15 @@ internal fun LocalServerLaunchOptionsDialog(
     val trimmedNoProxy = localNoProxyList.trim()
     val trimmedServerPassword = localServerPassword.trim()
     val canSave = !localEnabled || trimmedProxyUrl.isNotBlank()
-    val dialogListItemColors = ListItemDefaults.colors(containerColor = Color.Transparent)
-    val bodyMaxHeight = LocalConfiguration.current.screenHeightDp.dp * 0.58f
-    val bodyScrollState = rememberScrollState()
-
+    var submitted by remember { mutableStateOf(false) }
+    val save = {
+        if (canSave && !submitted) {
+            submitted = true
+            onSave(localEnabled, trimmedProxyUrl, trimmedNoProxy, localAllowLanAccess,
+                localServerUsername.trim(), trimmedServerPassword, localRunInBackground,
+                localAutoStart && localRunInBackground, localStartupTimeoutSec)
+        }
+    }
     val switchColors = if (isAmoled) {
         SwitchDefaults.colors(
             checkedThumbColor = MaterialTheme.colorScheme.primary,
@@ -1214,230 +1349,206 @@ internal fun LocalServerLaunchOptionsDialog(
         SwitchDefaults.colors()
     }
 
-    AppDialog(
+    AppSettingsDialog(
+        title = stringResource(R.string.home_local_launch_options),
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.home_local_launch_options),
-                style = MaterialTheme.typography.titleMedium,
-            )
-
-            Column(
-                modifier = Modifier
-                    .heightIn(max = bodyMaxHeight)
-                    .verticalScroll(bodyScrollState),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(stringResource(R.string.home_local_network_section), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.home_local_allow_lan_access)) },
-                    supportingContent = { Text(stringResource(R.string.home_local_allow_lan_access_desc)) },
-                    trailingContent = {
-                        Switch(
-                            checked = localAllowLanAccess,
-                            onCheckedChange = { localAllowLanAccess = it },
-                            colors = switchColors,
-                        )
-                    },
-                    colors = dialogListItemColors,
-                )
-
-                Text(stringResource(R.string.home_local_security_section), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                OutlinedTextField(
-                    value = localServerUsername,
-                    onValueChange = { localServerUsername = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text(stringResource(R.string.home_local_server_username_label)) },
-                    placeholder = { Text(stringResource(R.string.home_local_server_username_placeholder)) },
-                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Text),
-                )
-
-                OutlinedTextField(
-                    value = localServerPassword,
-                    onValueChange = { localServerPassword = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text(stringResource(R.string.home_local_server_password_label)) },
-                    placeholder = { Text(stringResource(R.string.home_local_server_password_placeholder)) },
-                    trailingIcon = {
-                        IconButton(onClick = { maskServerPassword = !maskServerPassword }) {
-                            Icon(
-                                imageVector = if (maskServerPassword) Lucide.Eye else Lucide.EyeOff,
-                                contentDescription = null,
-                            )
-                        }
-                    },
-                    visualTransformation = if (maskServerPassword) FullStringMaskTransformation else VisualTransformation.None,
-                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Password),
-                )
-
-                if (localAllowLanAccess && trimmedServerPassword.isBlank()) {
-                    Text(
-                        text = stringResource(R.string.home_local_lan_password_warning),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-
-                Text(stringResource(R.string.home_local_proxy_section), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.home_local_proxy_enable)) },
-                    supportingContent = { Text(stringResource(R.string.home_local_proxy_url_label)) },
-                    trailingContent = {
-                        Switch(
-                            checked = localEnabled,
-                            onCheckedChange = { localEnabled = it },
-                            colors = switchColors,
-                        )
-                    },
-                    colors = dialogListItemColors,
-                )
-
-                if (localEnabled) {
-                    OutlinedTextField(
-                        value = localProxyUrl,
-                        onValueChange = { localProxyUrl = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text(stringResource(R.string.home_local_proxy_url_label)) },
-                        placeholder = { Text("http://127.0.0.1:8080") },
-                        trailingIcon = {
-                            IconButton(onClick = { maskProxyUrl = !maskProxyUrl }) {
-                                Icon(
-                                    imageVector = if (maskProxyUrl) Lucide.Eye else Lucide.EyeOff,
-                                    contentDescription = null,
-                                )
-                            }
-                        },
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        isError = trimmedProxyUrl.isBlank(),
-                        visualTransformation = if (maskProxyUrl) FullStringMaskTransformation else VisualTransformation.None,
-                    )
-
-                    OutlinedTextField(
-                        value = localNoProxyList,
-                        onValueChange = { localNoProxyList = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 2,
-                        maxLines = 4,
-                        label = { Text(stringResource(R.string.home_local_proxy_no_proxy_label)) },
-                        placeholder = { Text(LocalServerManager.DEFAULT_NO_PROXY_LIST) },
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = KeyboardType.Text),
-                    )
-                }
-
-                if (localEnabled) {
-                    Text(
-                        text = stringResource(R.string.home_local_proxy_no_proxy_hint),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                Text(stringResource(R.string.home_local_autostart_section), style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.home_local_run_background_label)) },
-                    supportingContent = { Text(stringResource(R.string.home_local_run_background_desc)) },
-                    trailingContent = {
-                        Switch(
-                            checked = localRunInBackground,
-                            onCheckedChange = {
-                                localRunInBackground = it
-                                if (!it) {
-                                    localAutoStart = false
-                                }
-                            },
-                            colors = switchColors,
-                        )
-                    },
-                    colors = dialogListItemColors,
-                )
-
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.home_local_auto_start_label)) },
-                    supportingContent = {
-                        Text(
-                            if (localRunInBackground) {
-                                stringResource(R.string.home_local_auto_start_desc)
-                            } else {
-                                stringResource(R.string.home_local_auto_start_requires_background)
-                            }
-                        )
-                    },
-                    trailingContent = {
-                        Switch(
-                            checked = localAutoStart,
-                            onCheckedChange = { localAutoStart = it },
-                            enabled = localRunInBackground,
-                            colors = switchColors,
-                        )
-                    },
-                    colors = dialogListItemColors,
-                )
-
-                ExposedDropdownMenuBox(
-                    expanded = timeoutExpanded,
-                    onExpandedChange = { timeoutExpanded = !timeoutExpanded },
-                ) {
-                    OutlinedTextField(
-                        value = stringResource(R.string.home_local_startup_timeout_value, localStartupTimeoutSec),
-                        onValueChange = {},
-                        readOnly = true,
-                        modifier = Modifier.menuAnchor().fillMaxWidth(),
-                        label = { Text(stringResource(R.string.home_local_startup_timeout_label)) },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = timeoutExpanded) },
-                    )
-                    AppDropdownMenu(
-                        expanded = timeoutExpanded,
-                        onDismissRequest = { timeoutExpanded = false },
-                        modifier = Modifier.exposedDropdownSize().appPopupBorder(),
-                        containerColor = appPopupContainerColor(),
-                    ) {
-                        timeoutOptions.forEach { value ->
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.home_local_startup_timeout_value, value)) },
-                                onClick = {
-                                    localStartupTimeoutSec = value
-                                    timeoutExpanded = false
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-
+        actions = {
             AppDialogActions(
                 dismissText = stringResource(R.string.cancel),
                 confirmText = stringResource(R.string.server_save),
                 onDismiss = onDismiss,
-                onConfirm = {
-                    onSave(
-                        localEnabled,
-                        trimmedProxyUrl,
-                        trimmedNoProxy,
-                        localAllowLanAccess,
-                        localServerUsername.trim(),
-                        trimmedServerPassword,
-                        localRunInBackground,
-                        localAutoStart && localRunInBackground,
-                        localStartupTimeoutSec,
-                    )
-                },
-                confirmEnabled = canSave,
+                onConfirm = save,
+                confirmEnabled = canSave && !submitted,
+            )
+        },
+    ) {
+        LaunchOptionsSectionLabel(R.string.home_local_network_section)
+        LaunchOptionsSwitch(
+            title = stringResource(R.string.home_local_allow_lan_access),
+            description = stringResource(R.string.home_local_allow_lan_access_desc),
+            checked = localAllowLanAccess,
+            onCheckedChange = { localAllowLanAccess = it },
+            colors = switchColors,
+        )
+
+        LaunchOptionsSectionLabel(R.string.home_local_security_section)
+        if (v2) {
+            Text(stringResource(R.string.local_runtime_v2_auth_hint),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            dev.minios.ocremote.ui.components.HardwareSubmitTextField(
+                value = localServerUsername,
+                onValueChange = { localServerUsername = it },
+                modifier = Modifier.fillMaxWidth(),
+                submitEnabled = canSave && !submitted,
+                onSubmit = save,
+                label = { Text(stringResource(R.string.home_local_server_username_label)) },
+                placeholder = { Text(stringResource(R.string.home_local_server_username_placeholder)) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
             )
         }
+
+        dev.minios.ocremote.ui.components.HardwareSubmitTextField(
+            value = localServerPassword,
+            onValueChange = { localServerPassword = it },
+            modifier = Modifier.fillMaxWidth(),
+            submitEnabled = canSave && !submitted,
+            onSubmit = save,
+            label = { Text(stringResource(R.string.home_local_server_password_label)) },
+            placeholder = {
+                Text(stringResource(if (v2) R.string.local_runtime_v2_password_placeholder
+                    else R.string.home_local_server_password_placeholder))
+            },
+            trailingIcon = {
+                IconButton(onClick = { maskServerPassword = !maskServerPassword }) {
+                    Icon(
+                        imageVector = if (maskServerPassword) Lucide.Eye else Lucide.EyeOff,
+                        contentDescription = null,
+                    )
+                }
+            },
+            visualTransformation = if (maskServerPassword) FullStringMaskTransformation else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        )
+
+        if (!v2 && localAllowLanAccess && trimmedServerPassword.isBlank()) {
+            Text(
+                text = stringResource(R.string.home_local_lan_password_warning),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+
+        LaunchOptionsSectionLabel(R.string.home_local_proxy_section)
+        LaunchOptionsSwitch(
+            title = stringResource(R.string.home_local_proxy_enable),
+            description = stringResource(R.string.home_local_proxy_url_label),
+            checked = localEnabled,
+            onCheckedChange = { localEnabled = it },
+            colors = switchColors,
+        )
+        if (localEnabled) {
+            dev.minios.ocremote.ui.components.HardwareSubmitTextField(
+                value = localProxyUrl,
+                onValueChange = { localProxyUrl = it },
+                modifier = Modifier.fillMaxWidth(),
+                submitEnabled = canSave && !submitted,
+                onSubmit = save,
+                label = { Text(stringResource(R.string.home_local_proxy_url_label)) },
+                placeholder = { Text("http://127.0.0.1:8080") },
+                trailingIcon = {
+                    IconButton(onClick = { maskProxyUrl = !maskProxyUrl }) {
+                        Icon(
+                            imageVector = if (maskProxyUrl) Lucide.Eye else Lucide.EyeOff,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                isError = trimmedProxyUrl.isBlank(),
+                visualTransformation = if (maskProxyUrl) FullStringMaskTransformation else VisualTransformation.None,
+            )
+
+            OutlinedTextField(
+                value = localNoProxyList,
+                onValueChange = { localNoProxyList = it },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+                maxLines = 4,
+                label = { Text(stringResource(R.string.home_local_proxy_no_proxy_label)) },
+                placeholder = { Text(LocalServerManager.DEFAULT_NO_PROXY_LIST) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+            )
+
+            Text(
+                text = stringResource(R.string.home_local_proxy_no_proxy_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        LaunchOptionsSectionLabel(R.string.home_local_autostart_section)
+        LaunchOptionsSwitch(
+            title = stringResource(R.string.home_local_run_background_label),
+            description = stringResource(R.string.home_local_run_background_desc),
+            checked = localRunInBackground,
+            onCheckedChange = {
+                localRunInBackground = it
+                if (!it) localAutoStart = false
+            },
+            colors = switchColors,
+        )
+        LaunchOptionsSwitch(
+            title = stringResource(R.string.home_local_auto_start_label),
+            description = stringResource(if (localRunInBackground) R.string.home_local_auto_start_desc
+                else R.string.home_local_auto_start_requires_background),
+            checked = localAutoStart,
+            onCheckedChange = { localAutoStart = it },
+            enabled = localRunInBackground,
+            colors = switchColors,
+        )
+
+        ExposedDropdownMenuBox(
+            expanded = timeoutExpanded,
+            onExpandedChange = { timeoutExpanded = !timeoutExpanded },
+        ) {
+            OutlinedTextField(
+                value = stringResource(R.string.home_local_startup_timeout_value, localStartupTimeoutSec),
+                onValueChange = {},
+                readOnly = true,
+                modifier = Modifier.menuAnchor().fillMaxWidth(),
+                label = { Text(stringResource(R.string.home_local_startup_timeout_label)) },
+                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = timeoutExpanded) },
+            )
+            AppDropdownMenu(
+                expanded = timeoutExpanded,
+                onDismissRequest = { timeoutExpanded = false },
+                modifier = Modifier.exposedDropdownSize().appPopupBorder(),
+                containerColor = appPopupContainerColor(),
+            ) {
+                timeoutOptions.forEach { value ->
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.home_local_startup_timeout_value, value)) },
+                        onClick = {
+                            localStartupTimeoutSec = value
+                            timeoutExpanded = false
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LaunchOptionsSectionLabel(label: Int) {
+    Text(
+        text = stringResource(label),
+        style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun LaunchOptionsSwitch(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    colors: SwitchColors,
+    enabled: Boolean = true,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(description, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled, colors = colors)
     }
 }
 
@@ -1465,9 +1576,9 @@ private object FullStringMaskTransformation : VisualTransformation {
  * @param selectedKey The currently selected key.
  * @param onSelect    Called with the key when an option is tapped.
  * @param onDismiss   Called when the dialog should close.
- * @param maxHeight   Maximum dialog body height (useful for long lists).
+ * @param maxHeight   Maximum dialog height in dp (useful for long lists).
+ * @param leadingContent Optional decorative content before the option label.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun <K> SettingsPickerDialog(
     title: String,
@@ -1475,110 +1586,79 @@ internal fun <K> SettingsPickerDialog(
     selectedKey: K,
     onSelect: (K) -> Unit,
     onDismiss: () -> Unit,
-    maxHeight: Int = 480
+    maxHeight: Int = 480,
+    leadingContent: (@Composable (K) -> Unit)? = null,
 ) {
-    val isAmoled = isAmoledTheme()
+    AppSettingsPickerDialog(
+        title = title,
+        options = options,
+        selectedKey = selectedKey,
+        onSelect = onSelect,
+        onDismiss = onDismiss,
+        maxHeight = maxHeight,
+        leadingContent = leadingContent,
+    )
+}
 
-    val listState = rememberLazyListState()
+private fun AppAccentColor.labelResource(): Int = when (this) {
+    AppAccentColor.DEFAULT -> R.string.settings_accent_default
+    AppAccentColor.BLUE -> R.string.settings_accent_blue
+    AppAccentColor.TEAL -> R.string.settings_accent_teal
+    AppAccentColor.ROSE -> R.string.settings_accent_rose
+    AppAccentColor.AMBER -> R.string.settings_accent_amber
+    AppAccentColor.PURPLE -> R.string.settings_accent_purple
+    AppAccentColor.GREEN -> R.string.settings_accent_green
+}
 
-    // Scroll to selected item on first composition
-    val selectedIndex = remember(options, selectedKey) {
-        options.indexOfFirst { it.first == selectedKey }.coerceAtLeast(0)
-    }
-    LaunchedEffect(selectedIndex) {
-        listState.scrollToItem(selectedIndex)
-    }
+private fun AppPalette.labelResource(): Int = when (this) {
+    AppPalette.DEFAULT -> R.string.settings_accent_default
+    AppPalette.CATPPUCCIN_LATTE -> R.string.settings_palette_latte
+    AppPalette.CATPPUCCIN_FRAPPE -> R.string.settings_palette_frappe
+    AppPalette.CATPPUCCIN_MACCHIATO -> R.string.settings_palette_macchiato
+    AppPalette.CATPPUCCIN_MOCHA -> R.string.settings_palette_mocha
+    AppPalette.DRACULA -> R.string.settings_palette_dracula
+    AppPalette.NORD -> R.string.settings_palette_nord
+    AppPalette.SOLARIZED_LIGHT -> R.string.settings_palette_solarized_light
+    AppPalette.SOLARIZED_DARK -> R.string.settings_palette_solarized_dark
+    AppPalette.GRUVBOX_DARK -> R.string.settings_palette_gruvbox_dark
+}
 
-    AppDialog(
-        onDismissRequest = onDismiss,
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = maxHeight.dp),
-    ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                // Title
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(
-                        start = 24.dp,
-                        end = 24.dp,
-                        top = 20.dp,
-                        bottom = 8.dp
-                    )
-                )
+@Composable
+private fun ColorSwatch(color: Color) {
+    Box(
+        Modifier
+            .size(20.dp)
+            .background(color, CircleShape)
+            .border(1.dp, MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f), CircleShape),
+    )
+}
 
-                // Items
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .padding(horizontal = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    items(
-                        options,
-                        key = { it.first.toString() }
-                    ) { (key, label) ->
-                        val isSelected = key == selectedKey
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AppPickerItemShape)
-                                .background(
-                                    when {
-                                        isSelected -> appSelectedItemColor()
-                                        else -> Color.Transparent
-                                    }
-                                )
-                                .then(
-                                    if (isSelected && isAmoled) {
-                                        Modifier.border(
-                                            width = 1.dp,
-                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
-                                            shape = AppPickerItemShape,
-                                        )
-                                    } else {
-                                        Modifier
-                                    }
-                                )
-                                .clickable { onSelect(key) }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = label,
-                                modifier = Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = if (isSelected) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurface
-                            )
-                            if (isSelected) {
-                                Icon(
-                                    Lucide.Check,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(20.dp),
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                    }
-                }
+private data class InterfaceColorChoice(val palette: AppPalette, val accentColor: AppAccentColor) {
+    fun labelResource(): Int = if (palette == AppPalette.DEFAULT) accentColor.labelResource() else palette.labelResource()
+}
 
-                // Cancel button
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    AppSecondaryButton(onClick = onDismiss) {
-                        Text(stringResource(R.string.cancel))
-                    }
-                }
-            }
-    }
+private val INTERFACE_COLOR_CHOICES =
+    AppAccentColor.entries.map { InterfaceColorChoice(AppPalette.DEFAULT, it) } +
+        AppPalette.entries.filter { it != AppPalette.DEFAULT }.map { InterfaceColorChoice(it, AppAccentColor.DEFAULT) }
+
+@Composable
+private fun InterfaceColorPickerDialog(
+    currentChoice: InterfaceColorChoice,
+    onSelect: (InterfaceColorChoice) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    SettingsPickerDialog(
+        title = stringResource(R.string.settings_color_palette),
+        options = INTERFACE_COLOR_CHOICES.map { it to stringResource(it.labelResource()) },
+        selectedKey = currentChoice,
+        onSelect = onSelect,
+        onDismiss = onDismiss,
+        leadingContent = {
+            ColorSwatch(
+                if (it.palette == AppPalette.DEFAULT) accentSwatchColor(it.accentColor) else paletteSwatchColor(it.palette),
+            )
+        },
+    )
 }
 
 @Composable
@@ -1735,54 +1815,51 @@ private fun HapticPatternDialog(
     }
     val view = LocalView.current
 
-    AppDialog(onDismissRequest = onDismiss, modifier = Modifier.fillMaxWidth()) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+    AppSettingsDialog(
+        title = stringResource(R.string.settings_haptic_pattern),
+        onDismissRequest = onDismiss,
+        actions = {
+            AppDialogActions(
+                dismissText = stringResource(R.string.cancel),
+                confirmText = stringResource(R.string.server_save),
+                onDismiss = onDismiss,
+                onConfirm = { onSave(durationMillis.roundToInt(), amplitude.roundToInt()) },
+            )
+        },
+    ) {
+        Text(
+            stringResource(R.string.settings_haptic_duration_value, durationMillis.roundToInt()),
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        Slider(
+            value = durationMillis,
+            onValueChange = { durationMillis = it },
+            valueRange = 5f..100f,
+        )
+        Text(
+            stringResource(R.string.settings_haptic_amplitude_value, amplitude.roundToInt()),
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        Slider(
+            value = amplitude,
+            onValueChange = { amplitude = it },
+            valueRange = 1f..255f,
+        )
+        AppSecondaryButton(
+            onClick = {
+                AppHaptics.perform(
+                    view,
+                    AppHapticConfig(
+                        enabled = true,
+                        durationMillis = durationMillis.roundToInt(),
+                        amplitude = amplitude.roundToInt(),
+                    ),
+                )
+            },
+            modifier = Modifier.fillMaxWidth(),
+            outlined = true,
         ) {
-            Text(stringResource(R.string.settings_haptic_pattern), style = MaterialTheme.typography.titleMedium)
-            Text(
-                stringResource(R.string.settings_haptic_duration_value, durationMillis.roundToInt()),
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            Slider(
-                value = durationMillis,
-                onValueChange = { durationMillis = it },
-                valueRange = 5f..100f,
-            )
-            Text(
-                stringResource(R.string.settings_haptic_amplitude_value, amplitude.roundToInt()),
-                style = MaterialTheme.typography.bodyLarge,
-            )
-            Slider(
-                value = amplitude,
-                onValueChange = { amplitude = it },
-                valueRange = 1f..255f,
-            )
-            AppSecondaryButton(
-                onClick = {
-                    AppHaptics.perform(
-                        view,
-                        AppHapticConfig(
-                            enabled = true,
-                            durationMillis = durationMillis.roundToInt(),
-                            amplitude = amplitude.roundToInt(),
-                        ),
-                    )
-                },
-                modifier = Modifier.fillMaxWidth(),
-                outlined = true,
-            ) {
-                Text(stringResource(R.string.settings_haptic_test))
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                AppSecondaryButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-                AppPrimaryButton(
-                    onClick = { onSave(durationMillis.roundToInt(), amplitude.roundToInt()) },
-                ) {
-                    Text(stringResource(R.string.server_save))
-                }
-            }
+            Text(stringResource(R.string.settings_haptic_test))
         }
     }
 }
@@ -1795,46 +1872,28 @@ private fun TerminalFontSizeDialog(
 ) {
     var selected by remember(currentSize) { mutableFloatStateOf(currentSize.coerceIn(6f, 20f)) }
 
-    AppDialog(
+    AppSettingsDialog(
+        title = stringResource(R.string.settings_terminal_font_size),
         onDismissRequest = onDismiss,
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.settings_terminal_font_size),
-                style = MaterialTheme.typography.titleMedium,
+        actions = {
+            AppDialogActions(
+                dismissText = stringResource(R.string.cancel),
+                confirmText = stringResource(R.string.ok),
+                onDismiss = onDismiss,
+                onConfirm = { onSizeSelected(selected.roundToInt().toFloat()) },
             )
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = stringResource(R.string.settings_terminal_font_size_value, selected.roundToInt()),
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.padding(bottom = 12.dp)
-                )
-                Slider(
-                    value = selected,
-                    onValueChange = { selected = it },
-                    valueRange = 6f..20f,
-                    steps = 13
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-            ) {
-                AppSecondaryButton(onClick = onDismiss) {
-                    Text(stringResource(R.string.cancel))
-                }
-                AppPrimaryButton(onClick = { onSizeSelected(selected.roundToInt().toFloat()) }) {
-                    Text(stringResource(R.string.ok))
-                }
-            }
-        }
+        },
+    ) {
+        Text(
+            text = stringResource(R.string.settings_terminal_font_size_value, selected.roundToInt()),
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        Slider(
+            value = selected,
+            onValueChange = { selected = it },
+            valueRange = 6f..20f,
+            steps = 13,
+        )
     }
 }
 
@@ -1939,7 +1998,7 @@ private fun VoiceListenPickerDialog(
     onSelected: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    SettingsPickerDialog(
+    AppSettingsPickerDialog(
         title = stringResource(R.string.settings_voice_listen_for),
         options = listOf(15, 30, 60, 90, 120, 180).map { it to "$it s" },
         selectedKey = currentSeconds,
@@ -1954,7 +2013,7 @@ private fun VoicePausePickerDialog(
     onSelected: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    SettingsPickerDialog(
+    AppSettingsPickerDialog(
         title = stringResource(R.string.settings_voice_pause_for),
         options = listOf(2, 3, 4, 5, 6, 8, 10).map { it to "$it s" },
         selectedKey = currentSeconds,
@@ -1977,7 +2036,7 @@ private fun VoiceEnginePickerDialog(
             engines.forEach { engine -> add(engine.packageName to engine.label) }
         }
     }
-    SettingsPickerDialog(
+    AppSettingsPickerDialog(
         title = stringResource(R.string.settings_voice_tts_engine),
         options = options,
         selectedKey = currentEngine,

@@ -30,6 +30,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import dev.minios.ocremote.ui.components.LocalSettingsTabNavigation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -60,7 +61,7 @@ import kotlinx.coroutines.withContext
 import dev.minios.ocremote.ui.components.appPopupBorder
 import dev.minios.ocremote.ui.components.appPopupContainerColor
 import dev.minios.ocremote.ui.components.isAmoledTheme
-import dev.minios.ocremote.ui.components.AppDialog
+import dev.minios.ocremote.ui.components.AppSettingsDialog
 import dev.minios.ocremote.ui.components.AppPrimaryButton
 import dev.minios.ocremote.ui.components.AppSecondaryButton
 
@@ -73,6 +74,8 @@ fun DiagnosticsScreen(
     val entries by viewModel.entries.collectAsState()
     val logLevel by viewModel.logLevel.collectAsState()
     val exportEntryLimit by viewModel.exportEntryLimit.collectAsState()
+    val exportLimitSaving by viewModel.exportLimitSaving.collectAsState()
+    val exportLimitError by viewModel.exportLimitError.collectAsState()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val isAmoled = isAmoledTheme()
@@ -83,6 +86,7 @@ fun DiagnosticsScreen(
     var showClearConfirmation by remember { mutableStateOf(false) }
     val logLevelLabel = stringResource(
         when (logLevel) {
+            DiagnosticLogRepository.LOG_OFF -> R.string.diagnostics_level_off
             "ERROR" -> R.string.diagnostics_level_error
             "WARN" -> R.string.diagnostics_level_warn
             "DEBUG" -> R.string.diagnostics_level_debug
@@ -102,8 +106,10 @@ fun DiagnosticsScreen(
             TopAppBar(
                 title = { Text(stringResource(R.string.diagnostics_title), maxLines = 1) },
                 navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(backIcon(), contentDescription = stringResource(R.string.back))
+                    if (!LocalSettingsTabNavigation.current) {
+                        IconButton(onClick = onNavigateBack) {
+                            Icon(backIcon(), contentDescription = stringResource(R.string.back))
+                        }
                     }
                 },
                 actions = {
@@ -264,21 +270,10 @@ fun DiagnosticsScreen(
     }
 
     if (showClearConfirmation) {
-        AppDialog(onDismissRequest = { showClearConfirmation = false }) {
-            Text(
-                text = stringResource(R.string.diagnostics_clear_confirm_title),
-                style = MaterialTheme.typography.headlineSmall,
-                modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 24.dp),
-            )
-            Text(
-                text = stringResource(R.string.diagnostics_clear_confirm_message),
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.End,
-            ) {
+        AppSettingsDialog(
+            title = stringResource(R.string.diagnostics_clear_confirm_title),
+            onDismissRequest = { showClearConfirmation = false },
+            actions = {
                 AppSecondaryButton(onClick = { showClearConfirmation = false }) {
                     Text(stringResource(R.string.cancel))
                 }
@@ -291,7 +286,12 @@ fun DiagnosticsScreen(
                 ) {
                     Text(stringResource(R.string.diagnostics_clear))
                 }
-            }
+            },
+        ) {
+            Text(
+                text = stringResource(R.string.diagnostics_clear_confirm_message),
+                style = MaterialTheme.typography.bodyMedium,
+            )
         }
     }
 
@@ -301,6 +301,7 @@ fun DiagnosticsScreen(
             options = DiagnosticLogRepository.LOG_LEVELS.map { level ->
                 level to stringResource(
                     when (level) {
+                        DiagnosticLogRepository.LOG_OFF -> R.string.diagnostics_level_off
                         "ERROR" -> R.string.diagnostics_level_error
                         "WARN" -> R.string.diagnostics_level_warn
                         "DEBUG" -> R.string.diagnostics_level_debug
@@ -319,18 +320,14 @@ fun DiagnosticsScreen(
     }
 
     if (showExportLimitDialog) {
-        SettingsPickerDialog(
-            title = stringResource(R.string.diagnostics_export_count),
-            options = DiagnosticLogRepository.EXPORT_ENTRY_LIMITS.map { limit ->
-                limit.toString() to stringResource(R.string.diagnostics_export_count_value, limit)
-            },
-            selectedKey = exportEntryLimit.toString(),
-            onSelect = { limit ->
-                viewModel.setExportEntryLimit(limit.toInt())
-                showExportLimitDialog = false
+        DiagnosticExportLimitDialog(
+            current = exportEntryLimit,
+            onSave = { limit ->
+                viewModel.setExportEntryLimit(limit) { showExportLimitDialog = false }
             },
             onDismiss = { showExportLimitDialog = false },
-            maxHeight = 460,
+            saving = exportLimitSaving,
+            failed = exportLimitError,
         )
     }
 }

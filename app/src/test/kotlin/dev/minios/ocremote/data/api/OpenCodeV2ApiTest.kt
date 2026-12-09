@@ -31,7 +31,8 @@ internal data class FixtureResponse(
 @OptIn(io.ktor.util.InternalAPI::class)
 internal class FixtureEngine(private val handler: suspend (HttpRequestData) -> FixtureResponse) : HttpClientEngineBase("fixture") {
     override val config = HttpClientEngineConfig()
-    val requests = mutableListOf<HttpRequestData>()
+    override val supportedCapabilities = setOf(io.ktor.client.plugins.HttpTimeout)
+    val requests = java.util.concurrent.CopyOnWriteArrayList<HttpRequestData>()
 
     override suspend fun execute(data: HttpRequestData): HttpResponseData {
         requests += data
@@ -42,8 +43,9 @@ internal class FixtureEngine(private val handler: suspend (HttpRequestData) -> F
     }
 }
 
-internal fun fixtureClient(engine: FixtureEngine, json: Json): HttpClient = HttpClient(engine) {
+internal fun fixtureClient(engine: FixtureEngine, json: Json, withTimeouts: Boolean = false): HttpClient = HttpClient(engine) {
     install(ContentNegotiation) { json(json) }
+    if (withTimeouts) install(io.ktor.client.plugins.HttpTimeout)
 }
 
 internal fun HttpRequestData.jsonBody(json: Json): JsonObject =
@@ -216,7 +218,7 @@ class OpenCodeV2ApiTest {
     }
 
     @Test fun `optional empty form fields are omitted including implicit optional fields`() {
-        val form = json.parseToJsonElement("""{"fields":[{"key":"text","type":"string"},{"key":"flag","type":"boolean","required":false},{"key":"number","type":"number","required":false},{"key":"tags","type":"multiselect","required":false},{"key":"required","type":"string","required":true}]}""").jsonObject
+        val form = json.parseToJsonElement("""{"fields":[{"key":"text","type":"string"},{"key":"flag","type":"boolean","required":false},{"key":"number","type":"number","required":false},{"key":"tags","type":"multiselect","options":[],"custom":true,"required":false},{"key":"required","type":"string","required":true}]}""").jsonObject
         assertEquals(json.parseToJsonElement("""{"required":"value"}"""),
             v2FormAnswer(form, listOf(listOf(""), emptyList(), emptyList(), emptyList(), listOf("value"))))
     }
@@ -398,6 +400,39 @@ class OpenCodeV2ApiTest {
         }
     }
 
+    @Test fun `cross directory mutation discards an in flight catalog result`() = runBlocking {
+        val started = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        var loads = 0
+        val engine = FixtureEngine { request ->
+            when (request.url.encodedPath) {
+                "/api/provider" -> FixtureResponse("""{"data":[{"id":"p","name":"Provider","activation":"enabled"}]}""")
+                "/api/model" -> {
+                    val first = ++loads == 1
+                    if (first) { started.complete(Unit); release.await() }
+                    val model = if (first) "stale" else "fresh"
+                    FixtureResponse("""{"data":[{"id":"$model","providerID":"p","name":"Model","enabled":true}]}""")
+                }
+                "/api/model/default" -> FixtureResponse("""{"data":null}""")
+                "/api/provider/p" -> FixtureResponse("""{"data":{"integrationID":"integration"}}""")
+                "/api/integration/integration" -> FixtureResponse("""{"data":{"id":"integration"}}""")
+                "/api/integration/integration/connect/key" -> FixtureResponse()
+                else -> error("Unexpected fixture route")
+            }
+        }
+        fixtureClient(engine, json).use { client ->
+            val api = OpenCodeV2Api(client, json)
+            val pending = async { api.providers(conn, "/a") }
+            try {
+                kotlinx.coroutines.withTimeout(5_000) { started.await() }
+                api.setApiKey(conn, "p", "fixture", "/b")
+                release.complete(Unit)
+                assertEquals(setOf("fresh"), pending.await().all.single().models.keys)
+                assertEquals(2, loads)
+            } finally { release.complete(Unit) }
+        }
+    }
+
     @Test fun `export preserves importable payload without HTTP envelope`() = runBlocking {
         val data = """{"info":{"id":"ses_1","location":{"directory":"/workspace"},"metadata":{"nullable":null}},"messages":[{"id":"msg_1","type":"user","text":"Unicode: ação; quoted brace: \"}\""}]}"""
         val engine = FixtureEngine { request ->
@@ -461,6 +496,107 @@ class OpenCodeV2ApiTest {
         } finally { client.close() }
     }
 
+    @Test fun boundedAssistantSessionDiscoveryReadsServerNotLocalCacheAndStopsAtBudget() = runBlocking {
+        val engine = FixtureEngine { request ->
+            assertEquals("/api/session", request.url.encodedPath)
+            assertEquals(conn.authHeader, request.headers[HttpHeaders.Authorization])
+            when (request.url.parameters["cursor"]) {
+                null -> {
+                    assertEquals("null", request.url.parameters["parentID"])
+                    assertEquals("false", request.url.parameters["archived"])
+                    assertEquals("desc", request.url.parameters["order"])
+                    assertEquals("2", request.url.parameters["limit"])
+                    FixtureResponse("""{"data":[{"id":"ses_latest","location":{"directory":"/work"},"time":{"created":4,"updated":9}}],"cursor":{"next":"older"}}""")
+                }
+                "older" -> {
+                    assertEquals(setOf("limit", "cursor"), request.url.parameters.names())
+                    assertEquals("1", request.url.parameters["limit"])
+                    FixtureResponse("""{"data":[{"id":"ses_older","location":{"directory":"/other"},"time":{"created":3}}],"cursor":{"next":"third-page"}}""")
+                }
+                else -> error("Must never access a third page after reaching the bound")
+            }
+        }
+        val client = fixtureClient(engine, json)
+        try {
+            val result = OpenCodeV2Api(client, json).boundedRootSessions(conn, 2)
+            assertEquals(listOf("ses_latest", "ses_older"), result.sessions.map { it.id })
+            assertFalse("A server cursor must be reported as partial", result.complete)
+            assertEquals("third-page", result.nextCursor)
+            assertEquals(2, engine.requests.size)
+        } finally { client.close() }
+    }
+
+    @Test fun assistantSessionCursorCanContinuePastFirstPageWithoutSkippingOrRefetching() = runBlocking {
+        val engine = FixtureEngine { request ->
+            assertEquals("/api/session", request.url.encodedPath)
+            assertEquals(conn.authHeader, request.headers[HttpHeaders.Authorization])
+            when (request.url.parameters["cursor"]) {
+                null -> {
+                    assertEquals("null", request.url.parameters["parentID"])
+                    assertEquals("false", request.url.parameters["archived"])
+                    assertEquals("2", request.url.parameters["limit"])
+                    FixtureResponse("""{"data":[{"id":"ses_new1","location":{"directory":"/work"},"time":{"created":4}},
+                        {"id":"ses_new2","location":{"directory":"/work"},"time":{"created":3}}],
+                        "cursor":{"next":"older-token"}}""")
+                }
+                "older-token" -> {
+                    assertEquals(setOf("limit", "cursor"), request.url.parameters.names())
+                    assertEquals("2", request.url.parameters["limit"])
+                    FixtureResponse("""{"data":[{"id":"ses_old","location":{"directory":"/old"},"time":{"created":2}}],
+                        "cursor":{"next":null}}""")
+                }
+                else -> error("Must not skip a page or repeat an earlier cursor")
+            }
+        }
+        val client = fixtureClient(engine, json)
+        try {
+            val api = OpenCodeV2Api(client, json)
+            val first = api.boundedRootSessions(conn, 2)
+            assertEquals(listOf("ses_new1", "ses_new2"), first.sessions.map { it.id })
+            assertFalse(first.complete)
+            assertEquals("older-token", first.nextCursor)
+            val second = api.boundedRootSessions(conn, 2, first.nextCursor)
+            assertEquals(listOf("ses_old"), second.sessions.map { it.id })
+            assertTrue(second.complete)
+            assertNull(second.nextCursor)
+            assertEquals(2, engine.requests.size)
+        } finally { client.close() }
+    }
+
+    @Test fun assistantSessionCursorRejectsRepeatedOrMalformedContinuation() = runBlocking {
+        val engine = FixtureEngine { request ->
+            assertEquals("loop", request.url.parameters["cursor"])
+            FixtureResponse("""{"data":[],"cursor":{"next":"loop"}}""")
+        }
+        val client = fixtureClient(engine, json)
+        try {
+            val api = OpenCodeV2Api(client, json)
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { api.boundedRootSessions(conn, 3, "bad\nline") }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                runBlocking { api.boundedRootSessions(conn, 3, "x".repeat(2049)) }
+            }
+            assertTrue(runCatching { api.boundedRootSessions(conn, 3, "loop") }
+                .exceptionOrNull() is IllegalStateException)
+            assertEquals(1, engine.requests.size)
+        } finally { client.close() }
+    }
+
+    @Test fun boundedSessionDiscoveryReportsCompleteWhenLastCursorAbsent() = runBlocking {
+        val engine = FixtureEngine { request ->
+            assertEquals("/api/session", request.url.encodedPath)
+            FixtureResponse("""{"data":[{"id":"ses_target","location":{"directory":"/work"},"time":{"created":1}}],"cursor":{"next":null}}""")
+        }
+        val client = fixtureClient(engine, json)
+        try {
+            val result = OpenCodeV2Api(client, json).boundedRootSessions(conn, 50)
+            assertEquals("ses_target", result.sessions.single().id)
+            assertTrue(result.complete)
+            assertEquals(1, engine.requests.size)
+        } finally { client.close() }
+    }
+
     @Test fun `session pagination fails when server repeats cursor`() = runBlocking {
         val engine = FixtureEngine { FixtureResponse("""{"data":[],"cursor":{"next":"repeated"}}""") }
         val client = fixtureClient(engine, json)
@@ -513,7 +649,11 @@ class OpenCodeV2ApiTest {
     @Test fun `form replies use field keys option values and typed booleans and numbers`() = runBlocking {
         val engine = FixtureEngine { request ->
             when (request.url.encodedPath) {
-                "/api/form" -> FixtureResponse("""{"data":[{"id":"form_1","sessionID":"session_1","fields":[{"key":"choice","type":"string","options":[{"label":"Visible option","value":"internal-option"}]},{"key":"enabled","type":"boolean"},{"key":"count","type":"integer"},{"key":"ratio","type":"number"},{"key":"tags","type":"multiselect","options":[{"label":"Tag A","value":"a"},{"label":"Tag B","value":"b"}]}]}]}""")
+                "/api/session/session_1/form/form_1" -> {
+                    assertEquals(HttpMethod.Get, request.method)
+                    assertEquals("/workspace", request.headers["x-opencode-directory"])
+                    FixtureResponse("""{"data":{"id":"form_1","sessionID":"session_1","state":{"status":"pending"},"fields":[{"key":"choice","type":"string","options":[{"label":"Visible option","value":"internal-option"}]},{"key":"enabled","type":"boolean"},{"key":"count","type":"integer"},{"key":"ratio","type":"number"},{"key":"tags","type":"multiselect","options":[{"label":"Tag A","value":"a"},{"label":"Tag B","value":"b"}]}]}}""")
+                }
                 "/api/session/session_1/form/form_1/reply" -> {
                     assertEquals(HttpMethod.Post, request.method)
                     assertEquals(json.parseToJsonElement("""{"answer":{"choice":"internal-option","enabled":true,"count":3,"ratio":1.5,"tags":["a","b"]}}"""), request.jsonBody(json))
@@ -525,9 +665,53 @@ class OpenCodeV2ApiTest {
         val client = fixtureClient(engine, json)
         try {
             assertTrue(OpenCodeV2Api(client, json).replyQuestion(conn, "form_1",
-                listOf(listOf("Visible option"), listOf("true"), listOf("3"), listOf("1.5"), listOf("Tag A", "Tag B")), null))
+                listOf(listOf("internal-option"), listOf("true"), listOf("3"), listOf("1.5"), listOf("a", "b")),
+                "/workspace", "session_1"))
             assertEquals(2, engine.requests.size)
         } finally { client.close() }
+    }
+
+    @Test fun `form dismissal falls back to the scoped pending list only for an absent detail route`() = runBlocking {
+        val detail = "/api/session/session_1/form/form_1"
+        val engine = FixtureEngine { request ->
+            when (request.method to request.url.encodedPath) {
+                HttpMethod.Get to detail -> FixtureResponse(status = 404)
+                HttpMethod.Get to "/api/form" -> {
+                    assertEquals("/workspace", request.headers["x-opencode-directory"])
+                    assertEquals("/workspace", request.url.parameters["location[directory]"])
+                    FixtureResponse("""{"data":[{"id":"form_1","sessionID":"session_1","fields":[]}]}""")
+                }
+                HttpMethod.Delete to detail -> FixtureResponse(status = 204)
+                else -> error("Unexpected route")
+            }
+        }
+        fixtureClient(engine, json).use { client ->
+            assertTrue(OpenCodeV2Api(client, json).rejectQuestion(conn, "form_1", "/workspace", "session_1"))
+            assertEquals(3, engine.requests.size)
+        }
+    }
+
+    @Test fun `settled or mismatched detail and typed missing form never trigger a write or fallback`() = runBlocking {
+        val responses = listOf(
+            FixtureResponse("""{"data":{"id":"form_1","sessionID":"session_1","state":{"status":"cancelled"}}}"""),
+            FixtureResponse("""{"data":{"id":"form_1","sessionID":"session_other","state":{"status":"pending"}}}"""),
+            FixtureResponse("""{"_tag":"FormNotFoundError","id":"form_1","message":"Form not found"}""", status = 404),
+        )
+        for (response in responses) {
+            val engine = FixtureEngine { request ->
+                assertEquals(HttpMethod.Get, request.method)
+                assertEquals("/api/session/session_1/form/form_1", request.url.encodedPath)
+                response
+            }
+            fixtureClient(engine, json).use { client ->
+                val result = runCatching {
+                    OpenCodeV2Api(client, json).rejectQuestion(conn, "form_1", "/workspace", "session_1")
+                }
+                assertTrue(result.exceptionOrNull() is IllegalStateException ||
+                    result.exceptionOrNull() is OpenCodeHttpException)
+                assertEquals(1, engine.requests.size)
+            }
+        }
     }
 
     @Test fun `PTY creation sends scoped body and decodes data envelope`() = runBlocking {

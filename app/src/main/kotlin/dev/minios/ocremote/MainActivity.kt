@@ -9,8 +9,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import dev.minios.ocremote.logging.AppLogger as Log
-import android.view.KeyEvent
 import android.view.WindowManager
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -23,59 +24,60 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.core.view.WindowCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import dev.minios.ocremote.data.repository.SettingsRepository
+import dev.minios.ocremote.data.repository.ServerConnectionCommands
 import dev.minios.ocremote.data.repository.ServerConnectionStateRepository
 import dev.minios.ocremote.data.repository.ServerRepository
-import dev.minios.ocremote.data.repository.EventReducer
-import dev.minios.ocremote.domain.model.ServerConfig
+import dev.minios.ocremote.data.repository.ServerEventStore
+import dev.minios.ocremote.data.voice.PhoneVoiceKeyStore
+import dev.minios.ocremote.data.voice.VoicePreferences
+import dev.minios.ocremote.domain.model.AppAccentColor
+import dev.minios.ocremote.domain.model.AppPalette
 import dev.minios.ocremote.service.OpenCodeConnectionService
 import dev.minios.ocremote.ui.navigation.NavGraph
+import dev.minios.ocremote.ui.navigation.SessionNotificationDelivery
+import dev.minios.ocremote.ui.navigation.notificationSessionTarget
+import dev.minios.ocremote.ui.screens.chat.ChatTouchTraceWindow
 import dev.minios.ocremote.ui.theme.OpenCodeTheme
 import dev.minios.ocremote.voice.VoiceController
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.UUID
 import javax.inject.Inject
 
 private const val TAG = "MainActivity"
 
-internal fun findDeepLinkServer(
-    servers: List<ServerConfig>,
-    serverId: String,
-    serverUrl: String,
-): ServerConfig? {
-    return servers.firstOrNull { serverId.isNotBlank() && it.id == serverId }
-        ?: servers.firstOrNull { it.url.trimEnd('/') == serverUrl.trimEnd('/') }
-}
-
-/**
- * Pending deep-link info from notification tap.
- * NavGraph picks this up to navigate to WebView with the correct session URL.
- */
+/** Unresolved ID-only target from a notification tap. */
 data class SessionDeepLink(
     val serverId: String,
-    val serverUrl: String,
-    val username: String,
-    val password: String,
-    val serverName: String,
-    val sessionPath: String,  // e.g. /L2hvbWUv.../session/abc123
-    val sessionId: String = "", // raw session ID (fallback when sessionPath is empty)
-    val startMic: Boolean = false // notification "Listen": open mic on arrival
+    val sessionId: String,
+    val deliveryId: String,
+    val startMic: Boolean = false,
 )
+
+data class SharedAttachmentIntent(val deliveryId: String, val uris: List<Uri>)
 
 /**
  * Main Activity - Single Activity architecture with Jetpack Compose
  */
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        ChatTouchTraceWindow.record(ev)
+        return super.dispatchTouchEvent(ev)
+    }
+
     private val appExitReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == OpenCodeConnectionService.ACTION_APP_EXIT) {
@@ -91,37 +93,53 @@ class MainActivity : ComponentActivity() {
     lateinit var serverRepository: ServerRepository
 
     @Inject
+    lateinit var voiceController: VoiceController
+
+    @Inject
     lateinit var sessionWorkspace: dev.minios.ocremote.data.repository.SessionWorkspaceRepository
 
     @Inject
-    lateinit var eventReducer: EventReducer
+    lateinit var eventReducer: ServerEventStore
 
     @Inject
     lateinit var serverConnectionStateRepository: ServerConnectionStateRepository
 
     @Inject
-    lateinit var voiceController: VoiceController
+    lateinit var serverConnectionCommands: ServerConnectionCommands
 
     @Inject
     lateinit var updateRepository: dev.minios.ocremote.data.update.UpdateRepository
+    @Inject lateinit var clientMcp: dev.minios.ocremote.data.repository.ClientMcpRepository
+    @Inject lateinit var fileTransfers: dev.minios.ocremote.data.repository.GlobalFileTransferManager
+    private val showFileTransfers = kotlinx.coroutines.flow.MutableStateFlow(false)
+    private val clientMcpOwner = java.util.UUID.randomUUID().toString()
 
     private var updateCheckJob: kotlinx.coroutines.Job? = null
     
-    /**
-     * Shared flow for deep-link events from notification taps.
-     * NavGraph subscribes and navigates to the target session when a value is emitted.
-     * Uses replay=1 so a cold-start deep-link is not lost before NavGraph starts collecting.
-     */
-    private val _deepLinkFlow = MutableSharedFlow<SessionDeepLink>(replay = 1)
+    private val sessionNotifications = SessionNotificationDelivery()
     private val _syncSettingsFlow = MutableSharedFlow<Unit>(replay = 1)
+    private val _voiceCallFlow = MutableSharedFlow<String>(replay = 1)
+    @Inject lateinit var voiceCalls: dev.minios.ocremote.data.voice.VoiceCallRuntime
+    @Inject lateinit var voicePreferences: VoicePreferences
+    @Inject lateinit var voiceOwners: dev.minios.ocremote.ui.screens.server.VoiceSessionOwners
+    @Inject lateinit var voiceAppLocation: dev.minios.ocremote.data.voice.VoiceAppLocationHub
+    @Inject lateinit var voiceAppNavigation: dev.minios.ocremote.data.voice.VoiceAppNavigation
+    @Inject lateinit var voiceUserApproval: dev.minios.ocremote.data.voice.VoiceUserApproval
+    @Inject lateinit var voiceScreenshots: dev.minios.ocremote.data.voice.VoiceAppScreenshotHub
+
+    private val voiceAssistantConfigured by lazy {
+        combine(voicePreferences.hasAudioModel, PhoneVoiceKeyStore(applicationContext).savedAudioKeyConfigured) {
+            model, credential -> model && credential
+        }.distinctUntilChanged()
+    }
 
     /**
      * Shared flow for attachments received via ACTION_SEND / ACTION_SEND_MULTIPLE.
      * NavGraph / ChatScreen consumes these to pre-populate attachments.
      * Uses replay=1 so a late subscriber (ChatScreen opened after share) still gets the URIs.
      */
-    private val _sharedAttachmentsFlow = MutableSharedFlow<List<Uri>>(replay = 1)
-    val sharedAttachmentsFlow = _sharedAttachmentsFlow.asSharedFlow()
+    private val _sharedAttachmentsFlow = MutableSharedFlow<SharedAttachmentIntent>(replay = 1)
+    private var pendingShareIntent: SharedAttachmentIntent? = null
 
     /** Language code applied via attachBaseContext for this Activity instance. */
     private var appliedLanguage: String = ""
@@ -180,14 +198,15 @@ class MainActivity : ComponentActivity() {
             }
         }
         
-        // Handle notification tap that launched the activity
-        handleSessionIntent(intent)
-        handleSyncSettingsIntent(intent)
-        // Voice notification "Listen" action
-        handleMicIntent(intent)
-        // Handle attachments shared into the activity
-        handleShareIntent(intent)
-        
+        if (savedInstanceState == null) {
+            dispatchActivityIntent(intent, UUID.randomUUID().toString())
+        } else {
+            restorePendingNavigation(savedInstanceState)
+            if (savedInstanceState.getBoolean(STATE_PENDING_SYNC)) _syncSettingsFlow.tryEmit(Unit)
+            savedInstanceState.getString(STATE_PENDING_CALL)?.takeIf(voiceCalls::isCurrent)?.let(_voiceCallFlow::tryEmit)
+            showFileTransfers.value = savedInstanceState.getBoolean(STATE_PENDING_TRANSFERS)
+        }
+
         setContent {
             // Collect theme preference
             val appTheme by settingsRepository.appTheme.collectAsState(initial = "system")
@@ -195,6 +214,8 @@ class MainActivity : ComponentActivity() {
                 initial = SettingsRepository.DEFAULT_DYNAMIC_COLOR,
             )
             val amoledDark by settingsRepository.amoledDark.collectAsState(initial = false)
+            val accentColor by settingsRepository.accentColor.collectAsState(initial = AppAccentColor.DEFAULT)
+            val palette by settingsRepository.palette.collectAsState(initial = AppPalette.DEFAULT)
             val sessionFeatures by settingsRepository.sessionFeatures.collectAsState(
                 initial = null,
             )
@@ -209,37 +230,64 @@ class MainActivity : ComponentActivity() {
                 else -> systemDarkTheme
             }
             
-            OpenCodeTheme(darkTheme = darkTheme, dynamicColor = dynamicColor, amoledDark = amoledDark) {
-                
-                // Set status bar color based on theme
+            OpenCodeTheme(
+                darkTheme = darkTheme,
+                dynamicColor = dynamicColor,
+                amoledDark = amoledDark,
+                accentColor = accentColor,
+                palette = palette,
+            ) {
+                // Match the rendered background: a palette can override the saved light/dark mode.
+                val lightBackground = MaterialTheme.colorScheme.background.luminance() > 0.5f
                 SideEffect {
                     val window = this.window
                     window.statusBarColor = Color.Transparent.toArgb()
                     window.navigationBarColor = Color.Transparent.toArgb()
                     
                     val insetsController = WindowCompat.getInsetsController(window, window.decorView)
-                    insetsController.isAppearanceLightStatusBars = !darkTheme
-                    insetsController.isAppearanceLightNavigationBars = !darkTheme
+                    insetsController.isAppearanceLightStatusBars = lightBackground
+                    insetsController.isAppearanceLightNavigationBars = lightBackground
                 }
                 
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
-                    if (sessionFeatures != null) androidx.compose.runtime.CompositionLocalProvider(
-                        dev.minios.ocremote.ui.components.LocalSessionFeatures provides requireNotNull(sessionFeatures),
+                dev.minios.ocremote.ui.screens.server.VoiceScreenshotHost(voiceScreenshots, this@MainActivity)
+                dev.minios.ocremote.ui.navigation.NavigationWindow {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.background
                     ) {
-                        NavGraph(
-                            deepLinkFlow = _deepLinkFlow,
-                            syncSettingsFlow = _syncSettingsFlow,
-                            sharedAttachmentsFlow = sharedAttachmentsFlow,
-                            settingsRepository = settingsRepository,
-                            serverRepository = serverRepository,
-                            sessionWorkspace = sessionWorkspace,
-                            eventReducer = eventReducer,
-                            connectedServerIds = connectedServerIds,
-                            connectingServerIds = connectingServerIds,
-                        )
+                        if (sessionFeatures != null) androidx.compose.runtime.CompositionLocalProvider(
+                            dev.minios.ocremote.ui.components.LocalSessionFeatures provides requireNotNull(sessionFeatures),
+                        ) {
+                            val transfersRequested by showFileTransfers.collectAsState()
+                            dev.minios.ocremote.ui.components.GlobalFileTransfers(
+                                manager = fileTransfers,
+                                openRequested = transfersRequested,
+                                onOpenConsumed = { showFileTransfers.value = false },
+                            ) {
+                                NavGraph(
+                                    sessionNotifications = sessionNotifications,
+                                    syncSettingsFlow = _syncSettingsFlow,
+                                    sharedAttachmentsFlow = _sharedAttachmentsFlow,
+                                    onExternalIntentHandled = ::acknowledgeNavigation,
+                                    settingsRepository = settingsRepository,
+                                    serverRepository = serverRepository,
+                                    connectionState = serverConnectionStateRepository,
+                                    connectionCommands = serverConnectionCommands,
+                                    sessionWorkspace = sessionWorkspace,
+                                    eventReducer = eventReducer,
+                                    connectedServerIds = connectedServerIds,
+                                    connectingServerIds = connectingServerIds,
+                                    voiceCallFlow = _voiceCallFlow,
+                                    resolveVoiceCall = voiceCalls::launch,
+                                    voiceCallRuntime = voiceCalls,
+                                    voiceAssistantConfigured = voiceAssistantConfigured,
+                                    voiceOwners = voiceOwners,
+                                    voiceAppLocation = voiceAppLocation,
+                                    voiceAppNavigation = voiceAppNavigation,
+                                    voiceUserApproval = voiceUserApproval,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -248,6 +296,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        voiceUserApproval.setForeground(true)
+        fileTransfers.setAppForeground(true)
+        clientMcp.setForeground(clientMcpOwner, true)
         if (updateCheckJob?.isActive != true) {
             updateCheckJob = lifecycleScope.launch {
                 updateRepository.restore()
@@ -257,64 +308,79 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        clientMcp.setForeground(clientMcpOwner, false)
         unregisterReceiver(appExitReceiver)
         super.onDestroy()
+    }
+
+    override fun onStop() {
+        voiceUserApproval.setForeground(false)
+        fileTransfers.setAppForeground(false)
+        clientMcp.setForeground(clientMcpOwner, false)
+        super.onStop()
     }
     
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        // Handle notification tap when activity is already running
-        handleSessionIntent(intent)
+        dispatchActivityIntent(intent, UUID.randomUUID().toString())
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(STATE_PENDING_SYNC, _syncSettingsFlow.replayCache.isNotEmpty())
+        outState.putString(STATE_PENDING_CALL, _voiceCallFlow.replayCache.lastOrNull())
+        outState.putBoolean(STATE_PENDING_TRANSFERS, showFileTransfers.value)
+        sessionNotifications.pending.value?.link?.let {
+            outState.putStringArrayList(STATE_PENDING_SESSION, arrayListOf(it.deliveryId, it.serverId, it.sessionId))
+        }
+        pendingShareIntent?.let {
+            outState.putStringArrayList(STATE_PENDING_SHARE, ArrayList(listOf(it.deliveryId) + it.uris.map(Uri::toString)))
+        }
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun restorePendingNavigation(state: Bundle?) {
+        state?.getStringArrayList(STATE_PENDING_SESSION)?.takeIf { it.size == 3 }?.let {
+            sessionNotifications.submit(SessionDeepLink(serverId = it[1], sessionId = it[2], deliveryId = it[0]))
+        }
+        state?.getStringArrayList(STATE_PENDING_SHARE)?.takeIf { it.size > 1 }?.let {
+            publishSharedAttachments(SharedAttachmentIntent(it.first(), it.drop(1).map(Uri::parse)))
+        }
+    }
+
+    private fun acknowledgeNavigation(deliveryId: String) {
+        if (pendingShareIntent?.deliveryId == deliveryId) pendingShareIntent = null
+    }
+
+    private fun dispatchActivityIntent(intent: Intent?, deliveryId: String) {
+        handleSessionIntent(intent, deliveryId)
+        handleVoiceCallIntent(intent)
         handleSyncSettingsIntent(intent)
         handleMicIntent(intent)
-        // Handle attachments shared while the activity is already running
-        handleShareIntent(intent)
-    }
-    
-    private fun handleSessionIntent(intent: Intent?) {
-        if (intent?.action != OpenCodeConnectionService.ACTION_OPEN_SESSION) return
-
-        val serverId = intent.getStringExtra(OpenCodeConnectionService.EXTRA_SERVER_ID) ?: ""
-        val serverUrl = intent.getStringExtra(OpenCodeConnectionService.EXTRA_SERVER_URL) ?: return
-        val username = intent.getStringExtra(OpenCodeConnectionService.EXTRA_SERVER_USERNAME) ?: ""
-        val password = intent.getStringExtra(OpenCodeConnectionService.EXTRA_SERVER_PASSWORD) ?: ""
-        val serverName = intent.getStringExtra(OpenCodeConnectionService.EXTRA_SERVER_NAME) ?: serverUrl
-        val sessionPath = intent.getStringExtra(OpenCodeConnectionService.EXTRA_SESSION_PATH) ?: ""
-        val sessionId = intent.getStringExtra(OpenCodeConnectionService.EXTRA_SESSION_ID) ?: ""
-        
-        lifecycleScope.launch {
-            val savedServer = findDeepLinkServer(serverRepository.servers.first(), serverId, serverUrl)
-            val resolvedServerId = savedServer?.id ?: serverId
-            if (savedServer != null) {
-                val serviceIntent = Intent(this@MainActivity, OpenCodeConnectionService::class.java).apply {
-                    putExtra("server_id", savedServer.id)
-                    putExtra("server_name", savedServer.name)
-                    putExtra("server_url", savedServer.url)
-                    putExtra("server_username", savedServer.username)
-                    putExtra("server_password", savedServer.password)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(serviceIntent)
-                } else {
-                    startService(serviceIntent)
-                }
-            } else {
-                Log.w(TAG, "Deep-link server is not configured: $serverUrl")
+        handleShareIntent(intent, deliveryId)
+        if (intent?.action == dev.minios.ocremote.service.FileTransferService.ACTION_SHOW_FILE_TRANSFERS) {
+            showFileTransfers.value = true
+            intent.getStringExtra(dev.minios.ocremote.service.FileTransferService.EXTRA_TRANSFER_ID)?.let {
+                fileTransfers.requestOpen(it, transferOpenAction(intent))
+                intent.removeExtra(dev.minios.ocremote.service.FileTransferService.EXTRA_TRANSFER_ID)
             }
-
-            Log.i(TAG, "Session deep-link: $serverUrl$sessionPath (serverId=$resolvedServerId, sessionId=$sessionId)")
-            _deepLinkFlow.emit(
-                SessionDeepLink(
-                    serverId = resolvedServerId,
-                    serverUrl = savedServer?.url ?: serverUrl,
-                    username = savedServer?.username ?: username,
-                    password = savedServer?.password ?: password,
-                    serverName = savedServer?.displayName ?: serverName,
-                    sessionPath = sessionPath,
-                    sessionId = sessionId,
-                )
-            )
         }
+    }
+
+    private fun transferOpenAction(intent: Intent): dev.minios.ocremote.data.repository.FileOpenAction =
+        intent.getStringExtra("file_open_action")?.let { value ->
+            dev.minios.ocremote.data.repository.FileOpenAction.entries.firstOrNull { it.name == value }
+        } ?: dev.minios.ocremote.data.repository.FileOpenAction.OPEN
+    
+    private fun handleVoiceCallIntent(intent: Intent?) {
+        if (intent?.action != dev.minios.ocremote.service.VoiceCallNotifications.ACTION_OPEN) return
+        val id = intent.getStringExtra(dev.minios.ocremote.service.VoiceCallNotifications.EXTRA_CALL_ID) ?: return
+        if (voiceCalls.isCurrent(id)) _voiceCallFlow.tryEmit(id)
+    }
+
+    private fun handleSessionIntent(intent: Intent?, deliveryId: String) {
+        if (intent?.action != OpenCodeConnectionService.ACTION_OPEN_SESSION) return
+        val target = notificationSessionTarget(intent::getStringExtra) ?: return
+        sessionNotifications.submit(SessionDeepLink(target.serverId, target.sessionId, deliveryId))
     }
 
     private fun handleSyncSettingsIntent(intent: Intent?) {
@@ -336,7 +402,7 @@ class MainActivity : ComponentActivity() {
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
                 WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD,
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
             getSystemService(android.app.KeyguardManager::class.java)
                 ?.requestDismissKeyguard(this, null)
         }
@@ -346,7 +412,7 @@ class MainActivity : ComponentActivity() {
                 Log.w(TAG, "Mic trigger ignored: no remembered session")
                 return@launch
             }
-            val server = serverRepository.getServer(last.serverId)
+            val server = serverRepository.servers.first().firstOrNull { it.id == last.serverId }
             if (server == null) {
                 Log.w(TAG, "Mic trigger ignored: server ${last.serverId} not configured")
                 return@launch
@@ -356,15 +422,11 @@ class MainActivity : ComponentActivity() {
                 "Mic trigger → session ${last.sessionId} on ${server.displayName} " +
                     "vcId=${System.identityHashCode(voiceController)}",
             )
-            _deepLinkFlow.emit(
+            sessionNotifications.submit(
                 SessionDeepLink(
                     serverId = server.id,
-                    serverUrl = server.url,
-                    username = server.username,
-                    password = server.password ?: "",
-                    serverName = server.displayName,
-                    sessionPath = "",
                     sessionId = last.sessionId,
+                    deliveryId = UUID.randomUUID().toString(),
                     startMic = true,
                 )
             )
@@ -377,7 +439,7 @@ class MainActivity : ComponentActivity() {
      * Attachment type and size validation happens when ChatScreen reads each URI.
      * The URIs are content:// URIs that remain readable while the Activity is alive.
      */
-    private fun handleShareIntent(intent: Intent?) {
+    private fun handleShareIntent(intent: Intent?, deliveryId: String) {
         if (intent == null) return
 
         val uris = mutableListOf<Uri>()
@@ -413,9 +475,10 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        if (uris.isNotEmpty()) {
+        val contentUris = uris.filter { it.scheme == "content" }.distinct()
+        if (contentUris.isNotEmpty()) {
             // Take persistable read permission so URIs survive configuration changes
-            for (uri in uris) {
+            for (uri in contentUris) {
                 try {
                     contentResolver.takePersistableUriPermission(
                         uri,
@@ -426,9 +489,15 @@ class MainActivity : ComponentActivity() {
                     // the temporary grant from the share intent is still valid.
                 }
             }
-            Log.i(TAG, "Received ${uris.size} shared attachment(s)")
-            _sharedAttachmentsFlow.tryEmit(uris)
+            Log.i(TAG, "Received ${contentUris.size} shared attachment(s)")
+            publishSharedAttachments(SharedAttachmentIntent(deliveryId, contentUris))
         }
+    }
+
+    private fun publishSharedAttachments(target: SharedAttachmentIntent) {
+        pendingShareIntent?.let { acknowledgeNavigation(it.deliveryId) }
+        pendingShareIntent = target
+        _sharedAttachmentsFlow.tryEmit(target)
     }
 
     companion object {
@@ -436,6 +505,11 @@ class MainActivity : ComponentActivity() {
 
         /** Launched by the voice controller notification's Listen action. */
         const val ACTION_START_MIC = "com.dcon4.voxremote.action.START_MIC"
+        private const val STATE_PENDING_SESSION = "ocremote.pending_session_intent"
+        private const val STATE_PENDING_SHARE = "ocremote.pending_share_intent"
+        private const val STATE_PENDING_SYNC = "ocremote.pending_sync_intent"
+        private const val STATE_PENDING_CALL = "ocremote.pending_call_intent"
+        private const val STATE_PENDING_TRANSFERS = "ocremote.pending_transfers_intent"
 
         /** Parse BCP 47 tag (e.g. "pt-BR", "zh-CN", "en") into a [Locale]. */
         fun parseLocale(tag: String): Locale {

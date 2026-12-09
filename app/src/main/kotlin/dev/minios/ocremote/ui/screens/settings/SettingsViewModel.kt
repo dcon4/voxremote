@@ -9,9 +9,14 @@ import dev.minios.ocremote.data.repository.LocalServerManager
 import dev.minios.ocremote.data.repository.SettingsRepository
 import dev.minios.ocremote.data.repository.SyncRepository
 import dev.minios.ocremote.data.repository.SyncState
+import dev.minios.ocremote.domain.model.AppAccentColor
+import dev.minios.ocremote.domain.model.AppPalette
+import dev.minios.ocremote.domain.model.WebOpeningPreference
+import dev.minios.ocremote.logging.AppLogger as Log
 import dev.minios.ocremote.voice.TtsEngineInfo
 import dev.minios.ocremote.voice.VoiceController
 import dev.minios.ocremote.voice.VoiceControllerService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,6 +47,30 @@ class SettingsViewModel @Inject constructor(
                 voiceController.currentEngine().ifBlank { null },
             )
         }
+    }
+    val webOpeningPreference = settingsRepository.webOpeningPreference.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), WebOpeningPreference.ASK,
+    )
+
+    fun setWebOpeningPreference(preference: WebOpeningPreference, onResult: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setWebOpeningPreference(preference)
+                onResult(true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("SettingsViewModel", "Unable to save web opening preference", e)
+                onResult(false)
+            }
+        }
+    }
+
+    val additionalApiFeatures = settingsRepository.additionalApiFeatures.stateIn(
+        viewModelScope, SharingStarted.Eagerly, false,
+    )
+    fun setAdditionalApiFeatures(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setAdditionalApiFeatures(enabled) }
     }
 
     val sessionFeatures = settingsRepository.sessionFeatures.stateIn(
@@ -74,6 +103,35 @@ class SettingsViewModel @Inject constructor(
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = SettingsRepository.DEFAULT_DYNAMIC_COLOR,
     )
+
+    val accentColor = settingsRepository.accentColor.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), AppAccentColor.DEFAULT,
+    )
+
+    fun setAccentColor(accentColor: AppAccentColor, onFailure: () -> Unit) {
+        setInterfaceColors(AppPalette.DEFAULT, accentColor, onFailure)
+    }
+
+    val palette = settingsRepository.palette.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), AppPalette.DEFAULT,
+    )
+
+    fun setPalette(palette: AppPalette, onFailure: () -> Unit) {
+        setInterfaceColors(palette, AppAccentColor.DEFAULT, onFailure)
+    }
+
+    fun setInterfaceColors(palette: AppPalette, accentColor: AppAccentColor, onFailure: () -> Unit) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setInterfaceColors(palette, accentColor)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("SettingsViewModel", "Unable to save interface colors", e)
+                onFailure()
+            }
+        }
+    }
 
     val chatFontSize = settingsRepository.chatFontSize.stateIn(
         scope = viewModelScope,
@@ -116,6 +174,22 @@ class SettingsViewModel @Inject constructor(
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = false
     )
+
+    val dictationToggleMode = settingsRepository.dictationToggleMode.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), false,
+    )
+
+    fun setDictationToggleMode(enabled: Boolean) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setDictationToggleMode(enabled)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("SettingsViewModel", "Unable to save dictation input preference", e)
+            }
+        }
+    }
 
     val amoledDark = settingsRepository.amoledDark.stateIn(
         scope = viewModelScope,
@@ -206,6 +280,14 @@ class SettingsViewModel @Inject constructor(
         started = SharingStarted.WhileSubscribed(5000),
         initialValue = 60
     )
+
+    val localServerChannel = settingsRepository.localServerChannel.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), dev.minios.ocremote.domain.model.LocalServerChannel.V1,
+    )
+
+    fun setLocalServerChannel(channel: dev.minios.ocremote.domain.model.LocalServerChannel) {
+        viewModelScope.launch { settingsRepository.setLocalServerChannel(channel) }
+    }
 
     val showLocalRuntime = settingsRepository.showLocalRuntime.stateIn(
         scope = viewModelScope,

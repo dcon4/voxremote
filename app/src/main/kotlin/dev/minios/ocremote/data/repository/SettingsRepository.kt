@@ -11,8 +11,12 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import dev.minios.ocremote.data.sync.SyncSettings
+import dev.minios.ocremote.domain.model.AppAccentColor
+import dev.minios.ocremote.domain.model.AppPalette
 import dev.minios.ocremote.domain.model.FavoriteSessionSnapshot
 import dev.minios.ocremote.domain.model.SessionCategory
+import dev.minios.ocremote.domain.model.SessionReadMarker
+import dev.minios.ocremote.domain.model.WebOpeningPreference
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -39,6 +43,13 @@ class SettingsRepository @Inject constructor(
 ) {
     companion object {
         const val DEFAULT_DYNAMIC_COLOR = false
+        internal val ADDITIONAL_API_FEATURES_KEY = booleanPreferencesKey("additional_api_features")
+        internal val WEB_OPENING_PREFERENCE_KEY = stringPreferencesKey("web_opening_preference")
+        internal val ACCENT_COLOR_KEY = stringPreferencesKey("app_accent_color")
+        internal val PALETTE_KEY = stringPreferencesKey("app_palette")
+
+        internal fun additionalApiFeaturesEnabled(preferences: Preferences): Boolean =
+            preferences[ADDITIONAL_API_FEATURES_KEY] ?: false
 
         private val LANGUAGE_KEY = stringPreferencesKey("app_language")
         private val THEME_KEY = stringPreferencesKey("app_theme")
@@ -51,12 +62,14 @@ class SettingsRepository @Inject constructor(
         private val RECENT_DIRECTORY_COUNT_KEY = intPreferencesKey("recent_directory_count")
         private val CODE_WORD_WRAP_KEY = booleanPreferencesKey("code_word_wrap")
         private val CONFIRM_BEFORE_SEND_KEY = booleanPreferencesKey("confirm_before_send")
+        private val DICTATION_TOGGLE_MODE_KEY = booleanPreferencesKey("dictation_toggle_mode")
         private val AMOLED_DARK_KEY = booleanPreferencesKey("amoled_dark")
         private val COMPACT_MESSAGES_KEY = booleanPreferencesKey("compact_messages")
         private val COLLAPSE_TOOLS_KEY = booleanPreferencesKey("collapse_tools")
         private val HIDE_TOOL_DETAILS_KEY = booleanPreferencesKey("hide_tool_details")
         private val EXPAND_REASONING_KEY = booleanPreferencesKey("expand_reasoning")
         private val SHOW_TURN_DIVIDERS_KEY = booleanPreferencesKey("show_turn_dividers")
+        private val SHOW_VOICE_BACKEND_ANSWERS_KEY = booleanPreferencesKey("show_voice_backend_answers")
         private val GROUP_SESSIONS_BY_PROJECT_KEY = booleanPreferencesKey("group_sessions_by_project")
         private val FAVORITES_ENABLED_KEY = booleanPreferencesKey("favorites_enabled")
         private val CATEGORIES_ENABLED_KEY = booleanPreferencesKey("categories_enabled")
@@ -80,6 +93,7 @@ class SettingsRepository @Inject constructor(
         private val TERMINAL_FONT_SIZE_KEY = floatPreferencesKey("terminal_font_size")
         private val SHOW_TERMINAL_PANEL_HINT_KEY = booleanPreferencesKey("show_terminal_panel_hint")
         private val LOCAL_SETUP_COMPLETED_KEY = booleanPreferencesKey("local_setup_completed")
+        internal val LOCAL_SERVER_CHANNEL_KEY = stringPreferencesKey("local_server_channel")
         private val LOCAL_PROXY_ENABLED_KEY = booleanPreferencesKey("local_proxy_enabled")
         private val LOCAL_PROXY_URL_KEY = stringPreferencesKey("local_proxy_url")
         private val LOCAL_PROXY_NO_PROXY_KEY = stringPreferencesKey("local_proxy_no_proxy")
@@ -108,6 +122,7 @@ class SettingsRepository @Inject constructor(
         private const val SERVER_PINNED_SESSIONS_PREFIX = "server_pinned_sessions_"
         private const val SERVER_FAVORITE_SESSIONS_PREFIX = "server_favorite_sessions_"
         private const val SERVER_SESSION_CATEGORY_PREFIX = "server_session_category_"
+        private const val SERVER_SESSION_READ_PREFIX = "server_session_read_"
 
         internal fun dynamicColorEnabled(preferences: Preferences): Boolean =
             preferences[DYNAMIC_COLOR_KEY] ?: DEFAULT_DYNAMIC_COLOR
@@ -136,6 +151,35 @@ class SettingsRepository @Inject constructor(
 
     private fun serverSessionCategoryKey(serverId: String) =
         stringPreferencesKey(SERVER_SESSION_CATEGORY_PREFIX + serverId)
+
+    private fun serverSessionReadKey(serverId: String) =
+        stringPreferencesKey(SERVER_SESSION_READ_PREFIX + serverId)
+
+    /** Missing markers mean unknown, not unread. They remain local to this device. */
+    fun sessionReadMarkers(serverId: String): Flow<Map<String, SessionReadMarker>> =
+        dataStore.data.map { preferences ->
+            preferences[serverSessionReadKey(serverId)]?.let { encoded ->
+                runCatching { json.decodeFromString<Map<String, SessionReadMarker>>(encoded) }
+                    .getOrDefault(emptyMap())
+            }.orEmpty()
+        }
+
+    /** Advance only to the visible, loaded server snapshot; stale UI collectors cannot go backwards. */
+    suspend fun markSessionRead(serverId: String, sessionId: String, createdAt: Long, updatedAt: Long) {
+        require(serverId.isNotBlank() && serverId.length <= 256 && serverId.none(Char::isISOControl))
+        require(sessionId.startsWith("ses_") && sessionId.length <= 256 && sessionId.none(Char::isISOControl))
+        if (createdAt < 0 || updatedAt < createdAt) return
+        dataStore.edit { preferences ->
+            val key = serverSessionReadKey(serverId)
+            val stored = preferences[key]?.let { encoded ->
+                runCatching { json.decodeFromString<Map<String, SessionReadMarker>>(encoded) }
+                    .getOrDefault(emptyMap())
+            }.orEmpty()
+            val previous = stored[sessionId]
+            if (previous?.createdAt == createdAt && previous.readThroughUpdatedAt >= updatedAt) return@edit
+            preferences[key] = json.encodeToString(stored + (sessionId to SessionReadMarker(createdAt, updatedAt)))
+        }
+    }
 
     val sessionCategories: Flow<List<SessionCategory>> = dataStore.data.map { preferences ->
         preferences[SESSION_CATEGORIES_KEY]?.let { encoded ->
@@ -299,9 +343,15 @@ class SettingsRepository @Inject constructor(
         }
     }
 
-    /**
-     * Selected language code (e.g. "en", "ru", "de") or empty string for system default.
-     */
+    // Missing key deliberately stays false on both fresh and existing installations. Local to this
+    // installation: importing older sync settings must not opt a user into additional workflows.
+    val additionalApiFeatures: Flow<Boolean> = dataStore.data.map(::additionalApiFeaturesEnabled)
+
+    suspend fun setAdditionalApiFeatures(enabled: Boolean) {
+        dataStore.edit { it[ADDITIONAL_API_FEATURES_KEY] = enabled }
+    }
+
+    /** Selected language code (e.g. "en", "ru", "de") or empty string for system default. */
     val appLanguage: Flow<String> = dataStore.data.map { preferences ->
         preferences[LANGUAGE_KEY] ?: ""
     }
@@ -311,6 +361,46 @@ class SettingsRepository @Inject constructor(
      */
     val appTheme: Flow<String> = dataStore.data.map { preferences ->
         preferences[THEME_KEY] ?: "system"
+    }
+
+    /** Local appearance override, intentionally excluded from settings sync. */
+    val accentColor: Flow<AppAccentColor> = dataStore.data.map { preferences ->
+        if (AppPalette.fromStoredId(preferences[PALETTE_KEY]) == AppPalette.DEFAULT) {
+            AppAccentColor.fromStoredId(preferences[ACCENT_COLOR_KEY])
+        } else {
+            AppAccentColor.DEFAULT
+        }
+    }
+
+    suspend fun setAccentColor(accentColor: AppAccentColor) {
+        setInterfaceColors(AppPalette.DEFAULT, accentColor)
+    }
+
+    /** Local appearance palette, intentionally excluded from settings sync. */
+    val palette: Flow<AppPalette> = dataStore.data.map { preferences ->
+        AppPalette.fromStoredId(preferences[PALETTE_KEY])
+    }
+
+    suspend fun setPalette(palette: AppPalette) {
+        setInterfaceColors(palette, AppAccentColor.DEFAULT)
+    }
+
+    /** A named palette and a manual accent are alternative choices, stored together. */
+    suspend fun setInterfaceColors(palette: AppPalette, accentColor: AppAccentColor) {
+        dataStore.edit { preferences ->
+            preferences[PALETTE_KEY] = palette.id
+            preferences[ACCENT_COLOR_KEY] =
+                if (palette == AppPalette.DEFAULT) accentColor.id else AppAccentColor.DEFAULT.id
+        }
+    }
+
+    /** Local, app-global choice; old installs do not inherit a browser default. */
+    val webOpeningPreference: Flow<WebOpeningPreference> = dataStore.data.map { preferences ->
+        WebOpeningPreference.fromStoredValue(preferences[WEB_OPENING_PREFERENCE_KEY])
+    }
+
+    suspend fun setWebOpeningPreference(preference: WebOpeningPreference) {
+        dataStore.edit { it[WEB_OPENING_PREFERENCE_KEY] = preference.name }
     }
 
     /**
@@ -505,6 +595,15 @@ class SettingsRepository @Inject constructor(
         }
     }
 
+    /** Local input preference. Missing keys preserve hold-to-dictate on existing installations. */
+    val dictationToggleMode: Flow<Boolean> = dataStore.data.map { preferences ->
+        preferences[DICTATION_TOGGLE_MODE_KEY] ?: false
+    }
+
+    suspend fun setDictationToggleMode(enabled: Boolean) {
+        dataStore.edit { it[DICTATION_TOGGLE_MODE_KEY] = enabled }
+    }
+
     /**
      * Whether AMOLED pure black dark theme is enabled. Default: false.
      */
@@ -571,6 +670,15 @@ class SettingsRepository @Inject constructor(
         dataStore.edit { preferences -> preferences[SHOW_TURN_DIVIDERS_KEY] = enabled }
     }
 
+    /** Local display preference only; changing it does not alter voice routing or call lifetime. */
+    val showVoiceBackendAnswers: Flow<Boolean> = dataStore.data.map { preferences ->
+        preferences[SHOW_VOICE_BACKEND_ANSWERS_KEY] ?: false
+    }
+
+    suspend fun setShowVoiceBackendAnswers(enabled: Boolean) {
+        dataStore.edit { it[SHOW_VOICE_BACKEND_ANSWERS_KEY] = enabled }
+    }
+
     val sessionFeatures: Flow<dev.minios.ocremote.domain.model.SessionFeatures> = dataStore.data.map {
         dev.minios.ocremote.domain.model.SessionFeatures(
             favorites = it[FAVORITES_ENABLED_KEY] ?: true,
@@ -608,11 +716,6 @@ class SettingsRepository @Inject constructor(
 
     val hapticStrength: Flow<String> = dataStore.data.map { preferences ->
         preferences[HAPTIC_STRENGTH_KEY]?.takeIf { it in setOf("light", "medium", "strong") } ?: "medium"
-    }
-
-    suspend fun setHapticStrength(strength: String) {
-        require(strength in setOf("light", "medium", "strong"))
-        dataStore.edit { preferences -> preferences[HAPTIC_STRENGTH_KEY] = strength }
     }
 
     val hapticDurationMillis: Flow<Int> = dataStore.data.map { preferences ->
@@ -740,10 +843,11 @@ class SettingsRepository @Inject constructor(
      * Whether to show local runtime controls on Home screen. Default: true.
      */
     val showLocalRuntime: Flow<Boolean> = dataStore.data.map { preferences ->
-        preferences[SHOW_LOCAL_RUNTIME_KEY] ?: true
+        dev.minios.ocremote.distribution.DistributionPolicy.LOCAL_RUNTIME && (preferences[SHOW_LOCAL_RUNTIME_KEY] ?: true)
     }
 
     suspend fun setShowLocalRuntime(enabled: Boolean) {
+        if (!dev.minios.ocremote.distribution.DistributionPolicy.LOCAL_RUNTIME) return
         dataStore.edit { preferences ->
             preferences[SHOW_LOCAL_RUNTIME_KEY] = enabled
         }
@@ -775,6 +879,46 @@ class SettingsRepository @Inject constructor(
     /**
      * Whether the local Termux setup has been completed at least once.
      */
+    val localServerChannel: Flow<dev.minios.ocremote.domain.model.LocalServerChannel> = dataStore.data.map {
+        dev.minios.ocremote.domain.model.LocalServerChannel.fromPreference(it[LOCAL_SERVER_CHANNEL_KEY])
+    }
+
+    // One atomic preference emission avoids probing intermediate/default launch configurations.
+    internal val localRuntimeLaunchConfiguration: Flow<LocalRuntimeLaunchConfiguration> = dataStore.data.map {
+        LocalRuntimeLaunchConfiguration(
+            channel = dev.minios.ocremote.domain.model.LocalServerChannel.fromPreference(it[LOCAL_SERVER_CHANNEL_KEY]),
+            proxyEnabled = it[LOCAL_PROXY_ENABLED_KEY] ?: false,
+            proxyUrl = it[LOCAL_PROXY_URL_KEY] ?: "",
+            noProxy = it[LOCAL_PROXY_NO_PROXY_KEY] ?: LocalServerManager.DEFAULT_NO_PROXY_LIST,
+            allowLan = it[LOCAL_SERVER_ALLOW_LAN_KEY] ?: false,
+            username = it[LOCAL_SERVER_USERNAME_KEY] ?: "",
+            password = it[LOCAL_SERVER_PASSWORD_KEY] ?: "",
+            background = it[LOCAL_SERVER_RUN_IN_BACKGROUND_KEY] ?: true,
+            timeoutSec = (it[LOCAL_SERVER_STARTUP_TIMEOUT_SEC_KEY] ?: 30).coerceIn(10, 120),
+        )
+    }
+
+    suspend fun setLocalServerChannel(channel: dev.minios.ocremote.domain.model.LocalServerChannel) {
+        if (!dev.minios.ocremote.distribution.DistributionPolicy.LOCAL_RUNTIME) return
+        dataStore.edit { it[LOCAL_SERVER_CHANNEL_KEY] = channel.argument }
+    }
+
+    internal suspend fun setLocalLaunchOptions(config: LocalRuntimeLaunchConfiguration, autoStart: Boolean) {
+        if (!dev.minios.ocremote.distribution.DistributionPolicy.LOCAL_RUNTIME) return
+        dataStore.edit {
+            it[LOCAL_PROXY_ENABLED_KEY] = config.proxyEnabled
+            it[LOCAL_PROXY_URL_KEY] = config.proxyUrl.trim()
+            it[LOCAL_PROXY_NO_PROXY_KEY] = config.noProxy.split(',').map(String::trim).filter(String::isNotBlank)
+                .joinToString(",").ifBlank { LocalServerManager.DEFAULT_NO_PROXY_LIST }
+            it[LOCAL_SERVER_ALLOW_LAN_KEY] = config.allowLan
+            it[LOCAL_SERVER_USERNAME_KEY] = config.username.trim()
+            it[LOCAL_SERVER_PASSWORD_KEY] = config.password.trim()
+            it[LOCAL_SERVER_RUN_IN_BACKGROUND_KEY] = config.background
+            it[LOCAL_SERVER_AUTO_START_KEY] = autoStart && config.background
+            it[LOCAL_SERVER_STARTUP_TIMEOUT_SEC_KEY] = config.timeoutSec.coerceIn(10, 120)
+        }
+    }
+
     val localSetupCompleted: Flow<Boolean> = dataStore.data.map { preferences ->
         preferences[LOCAL_SETUP_COMPLETED_KEY] ?: false
     }
@@ -875,6 +1019,17 @@ class SettingsRepository @Inject constructor(
         }
     }
 
+    /** V2 always requires authentication. Allocate once, only on an explicit launch. */
+    internal suspend fun ensureLocalV2Password(): String {
+        dev.minios.ocremote.distribution.DistributionPolicy.requireLocalRuntime()
+        var password = ""
+        dataStore.edit { preferences ->
+            password = preferences[LOCAL_SERVER_PASSWORD_KEY]?.takeIf { it.isNotBlank() }
+                ?: java.util.UUID.randomUUID().toString().also { preferences[LOCAL_SERVER_PASSWORD_KEY] = it }
+        }
+        return password
+    }
+
     /**
      * Whether local runtime start command should run in background via Termux RunCommandService.
      */
@@ -892,10 +1047,11 @@ class SettingsRepository @Inject constructor(
      * Whether to auto-start local runtime on app launch when it is installed but not running.
      */
     val localServerAutoStart: Flow<Boolean> = dataStore.data.map { preferences ->
-        preferences[LOCAL_SERVER_AUTO_START_KEY] ?: false
+        dev.minios.ocremote.distribution.DistributionPolicy.LOCAL_RUNTIME && (preferences[LOCAL_SERVER_AUTO_START_KEY] ?: false)
     }
 
     suspend fun setLocalServerAutoStart(enabled: Boolean) {
+        if (!dev.minios.ocremote.distribution.DistributionPolicy.LOCAL_RUNTIME) return
         dataStore.edit { preferences ->
             preferences[LOCAL_SERVER_AUTO_START_KEY] = enabled
         }
@@ -976,7 +1132,7 @@ class SettingsRepository @Inject constructor(
             hapticDurationMillis = hapticDuration,
             hapticAmplitude = hapticAmplitude,
             reconnectMode = preferences[RECONNECT_MODE_KEY] ?: "normal",
-            backgroundWakeLock = preferences[BACKGROUND_WAKE_LOCK_KEY] ?: true,
+            backgroundWakeLock = preferences[BACKGROUND_WAKE_LOCK_KEY] ?: false,
             keepScreenOn = preferences[KEEP_SCREEN_ON_KEY] ?: false,
             silentNotifications = preferences[SILENT_NOTIFICATIONS_KEY] ?: false,
             compressImageAttachments = preferences[COMPRESS_IMAGE_ATTACHMENTS_KEY] ?: true,
@@ -986,19 +1142,6 @@ class SettingsRepository @Inject constructor(
             showLocalRuntime = preferences[SHOW_LOCAL_RUNTIME_KEY] ?: true,
             showTerminalPanelHint = preferences[SHOW_TERMINAL_PANEL_HINT_KEY] ?: true,
         )
-    }
-
-    suspend fun applySyncSettings(settings: SyncSettings, categories: List<SessionCategory>) {
-        dataStore.edit { preferences ->
-            applySyncSettingsTo(preferences, settings, categories)
-        }
-        updateSynchronousLocale(settings.appLanguage)
-    }
-
-    suspend fun syncSessionCategoryAssignmentsSnapshot(
-        serverIds: Collection<String>,
-    ): Map<String, Map<String, String>> {
-        return syncSessionCategoryAssignmentsSnapshotFrom(dataStore.data.first(), serverIds)
     }
 
     internal fun syncSessionCategoriesFrom(preferences: Preferences): List<SessionCategory> {
@@ -1060,15 +1203,6 @@ class SettingsRepository @Inject constructor(
         serverIds: Collection<String>,
     ): Map<String, Set<String>> = serverIds.associateWith { serverId ->
         preferences[serverModelHiddenKey(serverId)] ?: emptySet()
-    }
-
-    suspend fun applySyncSessionCategoryAssignments(
-        assignments: Map<String, Map<String, String>>,
-        serverIdMapping: Map<String, String>,
-    ) {
-        dataStore.edit { preferences ->
-            applySyncSessionCategoryAssignmentsTo(preferences, assignments, serverIdMapping)
-        }
     }
 
     internal fun applySyncSettingsTo(

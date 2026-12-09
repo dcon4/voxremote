@@ -1,5 +1,10 @@
 package dev.minios.ocremote.ui.screens.chat
 
+import androidx.compose.ui.unit.dp
+
+internal val ComposerActionTouchSize = 48.dp
+internal val ComposerActionCircleSize = 36.dp
+
 internal enum class ComposerAction {
     SEND,
     STOP,
@@ -17,3 +22,12 @@ internal fun composerAction(
     if (hasDraft && (!isShellMode || !isBusy)) return ComposerAction.SEND
     return ComposerAction.DISABLED
 }
+
+/** Keep the primary action from sending incomplete dictation or a partially imported draft. */
+internal fun composerSendEnabled(
+    action: ComposerAction,
+    dictationPhase: DictationPhase,
+    holdActive: Boolean,
+    importingImage: Boolean = false,
+): Boolean = action == ComposerAction.SEND &&
+    dictationPhase == DictationPhase.IDLE && !holdActive && !importingImage

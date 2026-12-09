@@ -35,7 +35,7 @@ object AppLogger {
         },
     )
     @Volatile private var repository: DiagnosticLogRepository? = null
-    @Volatile private var minimumLevel = "INFO"
+    @Volatile private var minimumLevel = DiagnosticLogRepository.LOG_OFF
 
     fun initialize(logRepository: DiagnosticLogRepository) {
         if (repository != null) return
@@ -101,6 +101,7 @@ object AppLogger {
     }
 
     fun recordCrash(thread: Thread, error: Throwable) {
+        if (!shouldPersist("FATAL")) return
         val details = throwableDetails(error) + ("thread" to thread.name)
         val entry = DiagnosticLogEntry(
             timestamp = System.currentTimeMillis(),
@@ -122,6 +123,26 @@ object AppLogger {
     }
 
     fun droppedEntryCount(): Long = droppedEntries.get()
+
+    /**
+     * Normal voice routing is diagnostic detail, not an error or forced INFO message.
+     * Persist only when the user selected DEBUG; never bypass normal level filtering.
+     * The existing capped SQLite log and export workflow own these records.
+     */
+    internal fun voiceRoute(entry: DiagnosticLogEntry) {
+        require(entry.category == "VoiceRoute" && entry.level == "DEBUG")
+        require(entry.message.matches(Regex("[A-Z_]+:[A-Z_]+")))
+        require(entry.details.size <= 12 && entry.details.all { (key, value) ->
+            when (key) {
+                "delegation", "response" -> value.matches(Regex("[0-9a-f]{16}"))
+                "correlation" -> value in setOf(
+                    "EXACT_CLIENT", "EXACT_RESPONSE", "DELEGATION", "SERIAL_INFERENCE", "AMBIGUOUS")
+                else -> key in setOf("request", "prompt", "call", "server", "session", "model",
+                    "tool", "source", "reason") && value.matches(Regex("[A-Za-z0-9_:-]{1,40}"))
+            }
+        })
+        if (shouldPersist("DEBUG")) queue.trySend(WriterCommand.Entry(entry))
+    }
 
     private inline fun write(
         level: String,
@@ -146,16 +167,20 @@ object AppLogger {
         return result
     }
 
-    private fun shouldPersist(level: String): Boolean {
-        val priorities = mapOf("ERROR" to 0, "WARN" to 1, "INFO" to 2, "DEBUG" to 3)
-        return (priorities[level] ?: 0) <= (priorities[minimumLevel] ?: 2)
-    }
+    private fun shouldPersist(level: String): Boolean = DiagnosticLogRepository.acceptsLevel(minimumLevel, level)
 
     private fun throwableDetails(error: Throwable): Map<String, String> {
         return buildMap {
             put("exception", error::class.java.name)
             error.cause?.let { put("cause", "${it::class.java.name}: ${it.message.orEmpty()}") }
-            put("stack", AndroidLog.getStackTraceString(error).lineSequence().take(12).joinToString("\n"))
+            put("stack", (AndroidLog.getStackTraceString(error) ?: error.stackTraceToString()).lineSequence().take(12).joinToString("\n"))
+            // Library frames often fill the short stack. Retain bounded application frames
+            // separately so an uncaught network error can be traced to its owning operation.
+            val appFrames = generateSequence(error) { it.cause }.take(4)
+                .flatMap { it.stackTrace.asSequence() }
+                .filter { it.className.startsWith("dev.minios.ocremote.") }
+                .distinct().take(8).joinToString("\n")
+            if (appFrames.isNotEmpty()) put("app_stack", appFrames)
         }
     }
 

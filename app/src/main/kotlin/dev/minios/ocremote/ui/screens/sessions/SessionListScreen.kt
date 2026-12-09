@@ -15,6 +15,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.AnimatedVisibility
@@ -24,11 +26,12 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -39,10 +42,11 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -54,36 +58,36 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.activity.compose.BackHandler
-import androidx.hilt.navigation.compose.hiltViewModel
+import dev.minios.ocremote.ui.navigation.serverViewModel
 import dev.minios.ocremote.R
 import dev.minios.ocremote.data.api.FileNode
 import dev.minios.ocremote.domain.model.Project
 import dev.minios.ocremote.domain.model.SessionStatus
 import dev.minios.ocremote.domain.model.SessionCategory
-import kotlinx.coroutines.flow.launchIn
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 import androidx.compose.animation.core.*
 import androidx.compose.ui.graphics.graphicsLayer
 import dev.minios.ocremote.ui.components.AppDialog
-import dev.minios.ocremote.ui.components.AppDialogShape
 import dev.minios.ocremote.ui.components.AppPrimaryButton
-import dev.minios.ocremote.ui.components.AppSearchShape
 import dev.minios.ocremote.ui.components.AppSecondaryButton
+import dev.minios.ocremote.ui.components.AppDialogShape
 import dev.minios.ocremote.ui.components.SessionCardContent
 import dev.minios.ocremote.ui.components.AppCardShape
 import dev.minios.ocremote.ui.components.appAmoledBorder
 import dev.minios.ocremote.ui.components.appDialogContainerColor
 import dev.minios.ocremote.ui.components.appDialogElevation
 import dev.minios.ocremote.ui.components.appPopupBorder
-import dev.minios.ocremote.ui.components.appPopupContainerColor
 import dev.minios.ocremote.ui.components.isAmoledTheme
 import dev.minios.ocremote.ui.components.AppLoadingEdge
+import dev.minios.ocremote.ui.components.LocalSettingsDesktopLayout
+import dev.minios.ocremote.ui.components.ResizeFloatingDialogForIme
 import dev.minios.ocremote.ui.components.ServerConnectionBanner
+import dev.minios.ocremote.ui.components.SettingsModalClose
 import dev.minios.ocremote.ui.components.sessionCategoryColor
 import dev.minios.ocremote.ui.components.sessionCategoryIcon
+import dev.minios.ocremote.ui.screens.server.ServerSettingSearch
 import dev.minios.ocremote.ui.screens.settings.SessionCategoriesDialog
 import com.google.accompanist.swiperefresh.SwipeRefresh
 import com.google.accompanist.swiperefresh.SwipeRefreshState
@@ -99,6 +103,9 @@ internal fun shouldRevealPromotedSession(
     previousTopSessionId != currentTopSessionId &&
     firstVisibleItemIndex <= 2 &&
     !searchActive
+
+internal fun canCreateSession(connected: Boolean, showingArchived: Boolean, selectionMode: Boolean): Boolean =
+    connected && !showingArchived && !selectionMode
 
 internal data class RecentSessionDirectory(
     val directory: String,
@@ -131,42 +138,8 @@ private fun PulsingDotsIndicator(
     dotSpacing: androidx.compose.ui.unit.Dp = 8.dp,
     color: Color = MaterialTheme.colorScheme.primary
 ) {
-    val transition = rememberInfiniteTransition(label = "pulsing_dots")
-    val scales2 = (0..2).map { index ->
-        transition.animateFloat(
-            initialValue = 0.4f,
-            targetValue = 0.4f,
-            animationSpec = infiniteRepeatable(
-                animation = keyframes {
-                    durationMillis = 1200
-                    val offset = index * 150
-                    0.4f at 0 + offset
-                    1.0f at 300 + offset
-                    0.4f at 600 + offset
-                    0.4f at 1200
-                },
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "dot_scale_$index"
-        )
-    }
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(dotSpacing),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        scales2.forEach { scale ->
-            Box(
-                modifier = Modifier
-                    .size(dotSize)
-                    .graphicsLayer {
-                        scaleX = scale.value
-                        scaleY = scale.value
-                        alpha = 0.3f + 0.7f * ((scale.value - 0.4f) / 0.6f)
-                    }
-                .background(color, CircleShape)
-            )
-        }
+    Box(modifier.size(dotSize * 3 + dotSpacing * 2, dotSize * 2), contentAlignment = Alignment.Center) {
+        dev.minios.ocremote.ui.components.LoadingIndicator(Modifier.size(dotSize * 2), color = color)
     }
 }
 
@@ -188,31 +161,51 @@ private fun ServerRefreshEdge(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SessionListScreen(
+internal fun SessionListScreen(
     onNavigateToChat: (sessionId: String, openTerminal: Boolean) -> Unit,
     onNavigateBack: () -> Unit,
     isServerConnected: Boolean = true,
     isServerConnecting: Boolean = false,
     onConnectServer: () -> Unit = {},
-    viewModel: SessionListViewModel = hiltViewModel()
+    viewModel: SessionListViewModel = serverViewModel(SessionListViewModel.Factory::create),
+    onSessionCreated: (SessionCreationResult) -> Unit = { onNavigateToChat(it.sessionId, false) },
+    active: Boolean = true,
+    worktreePageOwnsPresentation: Boolean = false,
+    isCurrentEntry: () -> Boolean = { true },
+    creationRequest: () -> SessionCreationRequest? = { null },
 ) {
     val uiState by viewModel.uiState.collectAsState()
     val groupByProject by viewModel.groupSessionsByProject.collectAsState()
     val recentDirectoryCount by viewModel.recentDirectoryCount.collectAsState()
     val isAmoled = isAmoledTheme()
-    // Navigate to newly created session
-    LaunchedEffect(viewModel) {
-        viewModel.navigateToSession
-            .onEach { sessionId ->
-                onNavigateToChat(sessionId, false)
+    val newSessionEnabled = canCreateSession(isServerConnected, uiState.showingArchived, uiState.isSelectionMode)
+    if (active) {
+        ObserveCreatedSession(viewModel) { result ->
+            if (!isCurrentEntry()) false else {
+                onSessionCreated(result)
+                true
             }
-            .launchIn(this)
+        }
     }
 
     // Rename dialog state
-    var showRenameDialog by remember { mutableStateOf(false) }
-    var renameSessionId by remember { mutableStateOf("") }
-    var renameText by remember { mutableStateOf("") }
+    var renameCandidate by remember { mutableStateOf<dev.minios.ocremote.domain.model.Session?>(null) }
+    var archiveCandidate by remember { mutableStateOf<dev.minios.ocremote.domain.model.Session?>(null) }
+    val worktreeState by viewModel.worktrees.state.collectAsState()
+    val importState by viewModel.sessionImport.state.collectAsState()
+    val additionalApiFeatures by viewModel.additionalApiFeatures.collectAsState()
+    val legacyWorkspaceState by viewModel.legacyWorkspaces.state.collectAsState()
+    if (legacyWorkspaceState.visible) {
+        LegacyWorkspaceDialog(legacyWorkspaceState, isServerConnected, viewModel.legacyWorkspaces) { workspace ->
+            viewModel.createWorkspaceSession(workspace, creationRequest())
+        }
+    }
+    if (importState.visible) SessionImportDialog(importState, isServerConnected, viewModel.sessionImport)
+    var serverActions by remember { mutableStateOf(false) }
+    fun changeArchive(session: dev.minios.ocremote.domain.model.Session) {
+        if (!session.isArchived && !uiState.canRestoreArchived) archiveCandidate = session
+        else viewModel.setArchived(session, !session.isArchived)
+    }
 
     // Delete confirmation dialog state
     var showDeleteDialog by remember { mutableStateOf(false) }
@@ -309,9 +302,12 @@ fun SessionListScreen(
                     title = {
                         Column {
                             Text(
-                                text = uiState.serverName.ifEmpty { stringResource(R.string.sessions_title) },
+                                text = dev.minios.ocremote.ui.navigation.LocalNavigationServer.current?.displayName
+                                    ?: uiState.serverName.ifEmpty { stringResource(R.string.sessions_title) },
                                 style = MaterialTheme.typography.titleMedium
                             )
+                            if (uiState.showingArchived) Text(stringResource(R.string.sessions_archive),
+                                style = MaterialTheme.typography.bodySmall)
                         }
                     },
                     navigationIcon = {
@@ -320,16 +316,30 @@ fun SessionListScreen(
                         }
                     },
                     actions = {
-                        IconButton(onClick = { viewModel.setGroupSessionsByProject(!groupByProject) }) {
-                             Icon(
-                                 imageVector = if (groupByProject) Lucide.List else Lucide.Folder,
-                                contentDescription = stringResource(
-                                    if (groupByProject) R.string.sessions_view_recent
-                                     else R.string.sessions_view_projects,
-                                 ),
-                                 modifier = if (groupByProject) Modifier.mirrorForRtl() else Modifier,
-                             )
+                        IconButton(
+                            onClick = { viewModel.worktrees.open() },
+                            enabled = !worktreeState.working || worktreeState.movingSession == null,
+                        ) {
+                            Icon(Lucide.GitBranch, stringResource(R.string.worktrees_title))
                         }
+                        IconButton(onClick = { viewModel.showArchived(!uiState.showingArchived) }) {
+                            Icon(if (uiState.showingArchived) Lucide.List else Lucide.Archive,
+                                stringResource(if (uiState.showingArchived) R.string.sessions_active else R.string.sessions_archive))
+                        }
+                         Box {
+                             IconButton(onClick = { serverActions = true }) { Icon(Lucide.EllipsisVertical, stringResource(R.string.session_import_more)) }
+                             dev.minios.ocremote.ui.components.AppDropdownMenu(serverActions, { serverActions = false }) {
+                                 dev.minios.ocremote.ui.components.AppDropdownMenuItem(
+                                     text = { Text(stringResource(if (groupByProject) R.string.sessions_view_single_list else R.string.sessions_view_projects)) },
+                                     onClick = { serverActions = false; viewModel.setGroupSessionsByProject(!groupByProject) })
+                                 if (additionalApiFeatures && viewModel.supportsSessionImport) dev.minios.ocremote.ui.components.AppDropdownMenuItem(
+                                     text = { Text(stringResource(R.string.session_import_title)) }, enabled = isServerConnected,
+                                     onClick = { serverActions = false; viewModel.sessionImport.open(uiState.projects.firstOrNull()?.worktree.orEmpty()) })
+                                 if (viewModel.supportsLegacyWorkspaces) dev.minios.ocremote.ui.components.AppDropdownMenuItem(
+                                     text = { Text(stringResource(R.string.legacy_workspaces_title)) }, enabled = isServerConnected,
+                                     onClick = { serverActions = false; viewModel.legacyWorkspaces.open() })
+                             }
+                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = MaterialTheme.colorScheme.surface
@@ -344,7 +354,7 @@ fun SessionListScreen(
             }
         },
         floatingActionButton = {
-            if (!uiState.isSelectionMode && isServerConnected) {
+            if (newSessionEnabled) {
                 FloatingActionButton(
                     onClick = {
                         // If there are known projects, show the quick dialog first;
@@ -383,6 +393,10 @@ fun SessionListScreen(
         }
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).readableContentWidth()) {
+        if (uiState.showingArchived && !uiState.canRestoreArchived && !uiState.isLoading) {
+            Text(stringResource(R.string.session_archive_v1_limit), Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
         if (!isServerConnected) {
             ServerConnectionBanner(
                 connecting = isServerConnecting,
@@ -453,15 +467,17 @@ fun SessionListScreen(
                             tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
                         )
                         Text(
-                            text = stringResource(R.string.sessions_empty),
+                            text = stringResource(if (uiState.showingArchived) R.string.sessions_archive_empty else R.string.sessions_empty),
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                         )
-                        Text(
-                            text = stringResource(R.string.sessions_tap_plus),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
-                        )
+                        if (newSessionEnabled) {
+                            Text(
+                                text = stringResource(R.string.sessions_tap_plus),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f),
+                            )
+                        }
                     }
                 }
                 else -> {
@@ -472,23 +488,11 @@ fun SessionListScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         item(key = "session-search") {
-                            OutlinedTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 4.dp),
-                                leadingIcon = { Icon(Lucide.Search, contentDescription = null) },
-                                trailingIcon = {
-                                    if (searchQuery.isNotEmpty()) {
-                                        IconButton(onClick = { searchQuery = "" }) {
-                                            Icon(Lucide.X, contentDescription = stringResource(R.string.close))
-                                        }
-                                    }
-                                },
-                                placeholder = { Text(stringResource(R.string.search_sessions)) },
-                                singleLine = true,
-                                shape = AppSearchShape,
+                            ServerSettingSearch(
+                                query = searchQuery,
+                                onQueryChange = { searchQuery = it },
+                                label = stringResource(R.string.search_sessions),
+                                modifier = Modifier.padding(bottom = 4.dp),
                             )
                         }
                         if (visibleGroups.isEmpty()) {
@@ -532,17 +536,19 @@ fun SessionListScreen(
                                     },
                                     onSaveCategory = viewModel::saveSessionCategory,
                                     onDeleteCategory = viewModel::deleteSessionCategory,
-                                    onRename = {
-                                        renameSessionId = item.session.id
-                                        renameText = item.session.title ?: ""
-                                        showRenameDialog = true
-                                    },
+                                    onRename = { renameCandidate = item.session },
                                     onDelete = {
                                         deleteSessionId = item.session.id
                                         deleteSessionTitle = item.session.title ?: untitledLabel
                                         showDeleteDialog = true
                                     },
                                     networkActionsEnabled = isServerConnected,
+                                    onArchive = { changeArchive(item.session) },
+                                    onMove = if (uiState.canMoveSessions && !item.session.isArchived) { { viewModel.worktrees.open(item.session) } } else null,
+                                    onTerminal = { onNavigateToChat(item.session.id, true) },
+                                    onWorkspace = if (viewModel.supportsLegacyWorkspaces) { { viewModel.legacyWorkspaces.open(item.session) } } else null,
+                                    archiveEnabled = isServerConnected && item.session.id !in uiState.archiveChanges &&
+                                        (!item.session.isArchived || uiState.canRestoreArchived),
                                 )
                             }
                         } else {
@@ -562,8 +568,8 @@ fun SessionListScreen(
                                             collapsedProjects + group.projectId
                                         }
                                     },
-                                    onNewSession = { viewModel.createNewSession(group.directory) },
-                                    newSessionEnabled = isServerConnected,
+                                     onNewSession = { viewModel.createNewSession(group.directory, creationRequest()) },
+                                     newSessionEnabled = newSessionEnabled,
                                 )
                             }
                                 if (expanded) items(group.sessions, key = { it.session.id }) { item ->
@@ -592,17 +598,19 @@ fun SessionListScreen(
                                     },
                                     onSaveCategory = viewModel::saveSessionCategory,
                                     onDeleteCategory = viewModel::deleteSessionCategory,
-                                    onRename = {
-                                        renameSessionId = item.session.id
-                                        renameText = item.session.title ?: ""
-                                        showRenameDialog = true
-                                    },
+                                    onRename = { renameCandidate = item.session },
                                     onDelete = {
                                         deleteSessionId = item.session.id
                                         deleteSessionTitle = item.session.title ?: untitledLabel
                                         showDeleteDialog = true
                                     },
                                     networkActionsEnabled = isServerConnected,
+                                    onArchive = { changeArchive(item.session) },
+                                    onMove = if (uiState.canMoveSessions && !item.session.isArchived) { { viewModel.worktrees.open(item.session) } } else null,
+                                    onTerminal = { onNavigateToChat(item.session.id, true) },
+                                    onWorkspace = if (viewModel.supportsLegacyWorkspaces) { { viewModel.legacyWorkspaces.open(item.session) } } else null,
+                                    archiveEnabled = isServerConnected && item.session.id !in uiState.archiveChanges &&
+                                        (!item.session.isArchived || uiState.canRestoreArchived),
                                 )
                                 }
                             }
@@ -623,7 +631,7 @@ fun SessionListScreen(
             limit = recentDirectoryCount,
             onSelectDirectory = { directory ->
                 showQuickNewSession = false
-                viewModel.createNewSession(directory = directory)
+                 viewModel.createNewSession(directory, creationRequest())
             },
             onBrowse = {
                 showQuickNewSession = false
@@ -640,7 +648,7 @@ fun SessionListScreen(
             projects = uiState.projects,
             onSelect = { directory ->
                 showOpenProject = false
-                viewModel.createNewSession(directory = directory)
+                 viewModel.createNewSession(directory, creationRequest())
             },
             onDismiss = { showOpenProject = false }
         )
@@ -678,76 +686,52 @@ fun SessionListScreen(
         }
     }
 
-    // Rename dialog
-    if (showRenameDialog) {
-        AppDialog(onDismissRequest = { showRenameDialog = false }, modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.session_rename),
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    OutlinedTextField(
-                        value = renameText,
-                        onValueChange = { renameText = it },
-                        label = { Text(stringResource(R.string.session_rename_title)) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        AppSecondaryButton(onClick = { showRenameDialog = false }) {
-                            Text(stringResource(R.string.cancel))
-                        }
-                        AppPrimaryButton(
-                            onClick = {
-                                viewModel.renameSession(renameSessionId, renameText)
-                                showRenameDialog = false
-                            },
-                            enabled = renameText.isNotBlank()
-                        ) {
-                            Text(stringResource(R.string.session_rename_button))
-                        }
-                    }
+    if (active && !worktreePageOwnsPresentation && worktreeState.visible &&
+        (worktreeState.movingSession != null || LocalSettingsDesktopLayout.current)
+    ) {
+        SessionListWorktrees(
+            viewModel, worktreeState, isServerConnected, isServerConnecting,
+            asPage = false, onConnect = onConnectServer, onDismiss = viewModel::closeWorktrees,
+            creationRequest = creationRequest,
+        )
+    }
+
+    archiveCandidate?.let { session ->
+        AppDialog(onDismissRequest = { archiveCandidate = null }, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.verticalScroll(rememberScrollState()).padding(24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(stringResource(R.string.session_archive), style = MaterialTheme.typography.titleLarge)
+                Text(stringResource(R.string.session_archive_v1_limit))
+                dev.minios.ocremote.ui.components.AppDialogActions(
+                    dismissText = stringResource(R.string.cancel), confirmText = stringResource(R.string.session_archive),
+                    onDismiss = { archiveCandidate = null },
+                    onConfirm = { viewModel.setArchived(session, true); archiveCandidate = null }, confirmEnabled = isServerConnected,
+                )
+            }
+        }
+    }
+
+    renameCandidate?.let { session ->
+        key(session.id) {
+            SessionRenameDialog(session.title.orEmpty(), enabled = isServerConnected, onDismiss = { renameCandidate = null }) { title ->
+                if (isServerConnected && renameCandidate?.id == session.id) {
+                    renameCandidate = null
+                    viewModel.renameSession(session.id, title)
                 }
+            }
         }
     }
 
     // Delete confirmation dialog
     if (showDeleteDialog) {
-        AppDialog(onDismissRequest = { showDeleteDialog = false }, modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.session_delete),
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Text(stringResource(R.string.session_delete_confirm, deleteSessionTitle))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        AppSecondaryButton(onClick = { showDeleteDialog = false }) {
-                            Text(stringResource(R.string.cancel))
-                        }
-                        AppPrimaryButton(
-                            onClick = {
-                                viewModel.deleteSession(deleteSessionId)
-                                showDeleteDialog = false
-                            },
-                            destructive = true,
-                        ) {
-                            Text(stringResource(R.string.delete))
-                        }
-                    }
-                }
-        }
+        SessionDeleteDialog(
+            title = deleteSessionTitle,
+            onDismiss = { showDeleteDialog = false },
+            onConfirm = {
+                viewModel.deleteSession(deleteSessionId)
+                showDeleteDialog = false
+            },
+            enabled = isServerConnected,
+        )
     }
 }
 
@@ -831,7 +815,7 @@ private fun OpenProjectDialog(
     onSelect: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val isAmoled = isAmoledTheme()
+    val desktop = LocalSettingsDesktopLayout.current
     val context = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var searchQuery by remember { mutableStateOf("") }
@@ -845,6 +829,7 @@ private fun OpenProjectDialog(
     var isCreatingFolder by remember { mutableStateOf(false) }
     var createFolderError by remember { mutableStateOf<String?>(null) }
     val focusRequester = remember { FocusRequester() }
+    val listState = rememberLazyListState()
 
     val isSearching = searchQuery.isNotBlank()
 
@@ -861,6 +846,7 @@ private fun OpenProjectDialog(
     // Re-list when currentDir changes
     LaunchedEffect(currentDir) {
         val dir = currentDir ?: return@LaunchedEffect
+        listState.requestScrollToItem(0)
         if (searchQuery.isBlank()) {
             isLoading = true
             directories = viewModel.listDirectories(dir)
@@ -871,6 +857,7 @@ private fun OpenProjectDialog(
     // Search debounce
     LaunchedEffect(searchQuery) {
         if (searchQuery.isBlank()) {
+            listState.requestScrollToItem(0)
             searchResults = emptyList()
             // Re-list current dir
             currentDir?.let {
@@ -903,249 +890,80 @@ private fun OpenProjectDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        if (!desktop) ResizeFloatingDialogForIme()
         Surface(
             modifier = Modifier
                 .widthIn(max = 840.dp).fillMaxWidth(0.92f)
-                .fillMaxHeight(0.75f),
+                .then(if (desktop) Modifier.fillMaxHeight(0.75f) else Modifier.heightIn(max = 720.dp).fillMaxHeight()),
             shape = AppDialogShape,
             color = appDialogContainerColor(),
             border = appAmoledBorder(),
             tonalElevation = appDialogElevation(),
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                // Header
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 20.dp, end = 8.dp, top = 16.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = stringResource(R.string.sessions_open_project),
-                        style = MaterialTheme.typography.titleMedium
+            OpenProjectPickerLayout(
+                modifier = Modifier.fillMaxSize(),
+                listState = listState,
+                onDismiss = onDismiss,
+                onCreateFolder = {
+                    showCreateFolderDialog = true
+                    createFolderError = null
+                    if (newFolderName.isBlank()) newFolderName = ""
+                },
+                search = {
+                    ServerSettingSearch(
+                        query = searchQuery,
+                        onQueryChange = { searchQuery = it },
+                        label = stringResource(R.string.sessions_search_folders),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        fieldModifier = Modifier.focusRequester(focusRequester),
                     )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Lucide.X, contentDescription = stringResource(R.string.close))
-                    }
-                }
-
-                // Search field
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp)
-                        .clip(AppSearchShape)
-                        .background(
-                            if (isAmoled) {
-                                Color.Black
-                            } else {
-                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-                            }
-                        )
-                        .then(
-                            if (isAmoled) {
-                                Modifier.border(
-                                    width = 1.dp,
-                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
-                                    shape = AppSearchShape
-                                )
-                            } else {
-                                Modifier
-                            }
-                        )
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        Lucide.Search,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                    )
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        modifier = Modifier
-                            .weight(1f)
-                            .focusRequester(focusRequester),
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            color = MaterialTheme.colorScheme.onSurface
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        decorationBox = { innerTextField ->
-                            if (searchQuery.isEmpty()) {
-                                Text(
-                                    text = stringResource(R.string.sessions_search_folders),
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                )
-                            }
-                            innerTextField()
-                        }
-                    )
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(
-                                Lucide.X,
-                                contentDescription = stringResource(R.string.chat_clear),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                            )
-                        }
-                    }
-                }
-
-                // Breadcrumb / current path (when not searching)
-                if (!isSearching && currentDir != null) {
-                    val canGoUp = currentDir != "/" && currentDir != homeDir
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .padding(horizontal = 20.dp, vertical = 4.dp)
-                            .then(
-                                if (canGoUp) Modifier
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .clickable {
-                                        // Navigate up
-                                        val parent = currentDir!!.trimEnd('/').substringBeforeLast('/')
-                                        currentDir = parent.ifEmpty { "/" }
-                                    } else Modifier
-                            ),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (canGoUp) {
-                            Icon(
-                                backIcon(),
-                                contentDescription = stringResource(R.string.back),
-                                modifier = Modifier.size(14.dp),
-                                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
-                            )
-                        }
-                        Text(
-                            text = tildeReplace(currentDir ?: "/"),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
-
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 4.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f)
-                )
-
-                Box(modifier = Modifier.fillMaxSize()) {
-                    // Content
-                    when {
-                        isLoading -> {
-                            Box(
-                                modifier = Modifier.fillMaxSize(),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                PulsingDotsIndicator(dotSize = 10.dp, dotSpacing = 6.dp)
-                            }
-                        }
-                        isSearching -> {
-                            // Search results
-                            if (searchResults.isEmpty()) {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.sessions_no_folders),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                    )
-                                }
-                            } else {
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(vertical = 4.dp)
-                                ) {
-                                    items(searchResults) { path ->
-                                        val absolutePath = path.trimEnd('/').ifEmpty { "/" }
-                                        DirectoryRow(
-                                            displayPath = tildeReplace(absolutePath) + "/",
-                                            onClick = { onSelect(absolutePath) },
-                                            onNavigate = {
-                                                // Navigate into this directory for further browsing
-                                                searchQuery = ""
-                                                currentDir = absolutePath
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        else -> {
-                            // Directory listing
-                            val showKnownProjects = currentDir == homeDir && projects.isNotEmpty()
-
-                            if (directories.isEmpty() && !showKnownProjects) {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = stringResource(R.string.sessions_empty_directory),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                    )
-                                }
-                            } else {
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentPadding = PaddingValues(vertical = 4.dp)
-                                ) {
-                                    items(directories, key = { it.name }) { node ->
-                                        val absPath = node.absolute ?: "${currentDir?.trimEnd('/')}/${node.name}"
-                                        DirectoryRow(
-                                            displayPath = tildeReplace(absPath) + "/",
-                                            onNavigate = {
-                                                // Navigate into this directory
-                                                currentDir = absPath
-                                            },
-                                            onClick = { onSelect(absPath) }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    FloatingActionButton(
-                        onClick = {
-                            showCreateFolderDialog = true
-                            createFolderError = null
-                            if (newFolderName.isBlank()) newFolderName = ""
-                        },
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .navigationBarsPadding()
-                            .imePadding()
-                            .padding(16.dp)
-                            .then(if (isAmoled) Modifier.appPopupBorder(FloatingActionButtonDefaults.shape) else Modifier),
-                        containerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = if (isAmoled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onPrimaryContainer,
-                        elevation = if (isAmoled) {
-                            FloatingActionButtonDefaults.elevation(
-                                defaultElevation = 0.dp,
-                                pressedElevation = 0.dp,
-                                focusedElevation = 0.dp,
-                                hoveredElevation = 0.dp,
-                            )
+                },
+                breadcrumb = {
+                    currentDir?.takeUnless { isSearching }?.let { directory ->
+                        val parent = if (directory != "/" && directory != homeDir) {
+                            { currentDir = directory.trimEnd('/').substringBeforeLast('/').ifEmpty { "/" } }
                         } else {
-                            FloatingActionButtonDefaults.elevation()
-                        },
-                    ) {
-                        Icon(Lucide.FolderPlus, contentDescription = stringResource(R.string.sessions_create_folder))
+                            null
+                        }
+                        OpenProjectBreadcrumb(tildeReplace(directory), onParent = parent)
+                    }
+                },
+            ) {
+                val noEntries = if (isSearching) searchResults.isEmpty()
+                    else directories.isEmpty() && !(currentDir == homeDir && projects.isNotEmpty())
+                when {
+                    isLoading || noEntries -> item {
+                        val statusModifier = if (desktop) Modifier.fillParentMaxSize() else Modifier.fillMaxWidth().padding(16.dp)
+                        Box(statusModifier, contentAlignment = Alignment.Center) {
+                            if (isLoading) {
+                                PulsingDotsIndicator(dotSize = 10.dp, dotSpacing = 6.dp)
+                            } else {
+                                Text(
+                                    stringResource(if (isSearching) R.string.sessions_no_folders else R.string.sessions_empty_directory),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                )
+                            }
+                        }
+                    }
+                    isSearching -> items(searchResults) { path ->
+                        val absolutePath = path.trimEnd('/').ifEmpty { "/" }
+                        DirectoryRow(
+                            displayPath = tildeReplace(absolutePath) + "/",
+                            onClick = { onSelect(absolutePath) },
+                            onNavigate = {
+                                searchQuery = ""
+                                currentDir = absolutePath
+                            },
+                        )
+                    }
+                    else -> items(directories, key = { it.name }) { node ->
+                        val absolutePath = node.absolute ?: "${currentDir?.trimEnd('/')}/${node.name}"
+                        DirectoryRow(
+                            displayPath = tildeReplace(absolutePath) + "/",
+                            onClick = { onSelect(absolutePath) },
+                            onNavigate = { currentDir = absolutePath },
+                        )
                     }
                 }
             }
@@ -1153,6 +971,41 @@ private fun OpenProjectDialog(
     }
 
     if (showCreateFolderDialog) {
+        val createFolder = {
+            if (showCreateFolderDialog && !isCreatingFolder) {
+                val parent = currentDir ?: homeDir ?: "/"
+                val name = newFolderName.trim()
+                if (name.isBlank()) {
+                    createFolderError = context.getString(R.string.sessions_create_folder_invalid_name)
+                } else {
+                    isCreatingFolder = true
+                    scope.launch {
+                        try {
+                            val result = viewModel.createDirectory(parent, name)
+                            result.onSuccess { createdPath ->
+                                showCreateFolderDialog = false
+                                newFolderName = ""
+                                createFolderError = null
+                                searchQuery = ""
+                                currentDir = parent
+                                directories = viewModel.listDirectories(parent)
+                                Toast.makeText(context,
+                                    context.getString(R.string.sessions_create_folder_success, tildeReplace(createdPath)),
+                                    Toast.LENGTH_SHORT).show()
+                            }.onFailure { error ->
+                                createFolderError = context.getString(when (error) {
+                                    is IllegalArgumentException -> R.string.sessions_create_folder_invalid_name
+                                    is java.nio.file.FileAlreadyExistsException -> R.string.sessions_create_folder_conflict
+                                    else -> R.string.sessions_create_folder_failed
+                                })
+                            }
+                        } finally {
+                            isCreatingFolder = false
+                        }
+                    }
+                }
+            }
+        }
         AppDialog(
             onDismissRequest = {
                 if (!isCreatingFolder) showCreateFolderDialog = false
@@ -1168,13 +1021,13 @@ private fun OpenProjectDialog(
                     style = MaterialTheme.typography.titleMedium,
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
+                    dev.minios.ocremote.ui.components.HardwareSubmitTextField(
                         value = newFolderName,
                         onValueChange = {
                             newFolderName = it
                             createFolderError = null
                         },
-                        singleLine = true,
+                        onSubmit = createFolder,
                         enabled = !isCreatingFolder,
                         label = { Text(stringResource(R.string.sessions_create_folder_name_label)) },
                         placeholder = { Text(stringResource(R.string.sessions_create_folder_name_placeholder)) },
@@ -1200,41 +1053,11 @@ private fun OpenProjectDialog(
                         Text(stringResource(R.string.cancel))
                     }
                     AppPrimaryButton(
-                        onClick = {
-                            val parent = currentDir ?: homeDir ?: "/"
-                            val name = newFolderName.trim()
-                            if (name.isBlank()) {
-                                createFolderError = context.getString(R.string.sessions_create_folder_invalid_name)
-                                return@AppPrimaryButton
-                            }
-
-                            isCreatingFolder = true
-                            scope.launch {
-                                val result = viewModel.createDirectory(parent, name)
-                                isCreatingFolder = false
-                                result.onSuccess { createdPath ->
-                                    showCreateFolderDialog = false
-                                    newFolderName = ""
-                                    createFolderError = null
-                                    searchQuery = ""
-                                    currentDir = parent
-                                    directories = viewModel.listDirectories(parent)
-                                    Toast
-                                        .makeText(
-                                            context,
-                                            context.getString(R.string.sessions_create_folder_success, tildeReplace(createdPath)),
-                                            Toast.LENGTH_SHORT,
-                                        )
-                                        .show()
-                                }.onFailure { error ->
-                                    createFolderError = error.message ?: context.getString(R.string.sessions_create_folder_failed)
-                                }
-                            }
-                        },
+                        onClick = createFolder,
                         enabled = !isCreatingFolder,
                     ) {
                         if (isCreatingFolder) {
-                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            dev.minios.ocremote.ui.components.LoadingIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                         } else {
                             Text(stringResource(R.string.sessions_create_folder_create))
                         }
@@ -1242,6 +1065,104 @@ private fun OpenProjectDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun OpenProjectPickerLayout(
+    listState: LazyListState,
+    onDismiss: () -> Unit,
+    onCreateFolder: () -> Unit,
+    search: @Composable () -> Unit,
+    breadcrumb: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    entries: LazyListScope.() -> Unit,
+) {
+    val desktop = LocalSettingsDesktopLayout.current
+    val amoled = isAmoledTheme()
+    val heading: @Composable () -> Unit = {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp, top = 16.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                stringResource(R.string.sessions_open_project),
+                Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (desktop) SettingsModalClose(onClose = onDismiss)
+        }
+    }
+    val divider: @Composable () -> Unit = {
+        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
+    }
+    Column(modifier) {
+        if (desktop) {
+            heading()
+            search()
+            breadcrumb()
+            divider()
+        }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            LazyColumn(
+                Modifier.fillMaxSize().testTag("openProjectResults"),
+                state = listState,
+                contentPadding = PaddingValues(vertical = 4.dp),
+            ) {
+                // When the keyboard leaves only a short viewport, the controls must not take
+                // all of it. The result list owns the scroll, and the action row never overlays it.
+                if (!desktop) {
+                    item { heading() }
+                    item { search() }
+                    item { Column { breadcrumb(); divider() } }
+                }
+                entries()
+            }
+            if (desktop) {
+                FloatingActionButton(
+                    onClick = onCreateFolder,
+                    modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding().imePadding().padding(16.dp)
+                        .then(if (amoled) Modifier.appPopupBorder(FloatingActionButtonDefaults.shape) else Modifier),
+                    containerColor = if (amoled) Color.Black else MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = if (amoled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onPrimaryContainer,
+                    elevation = if (amoled) FloatingActionButtonDefaults.elevation(0.dp, 0.dp, 0.dp, 0.dp)
+                        else FloatingActionButtonDefaults.elevation(),
+                ) {
+                    Icon(Lucide.FolderPlus, stringResource(R.string.sessions_create_folder))
+                }
+            }
+        }
+        if (!desktop) {
+            HorizontalDivider()
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
+                IconButton(onClick = onCreateFolder) {
+                    Icon(Lucide.FolderPlus, stringResource(R.string.sessions_create_folder))
+                }
+                SettingsModalClose(onClose = onDismiss)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenProjectBreadcrumb(path: String, onParent: (() -> Unit)?) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 20.dp, vertical = 4.dp)
+            .then(if (onParent != null) Modifier.clip(RoundedCornerShape(4.dp)).clickable(onClick = onParent) else Modifier),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        if (onParent != null) {
+            Icon(backIcon(), stringResource(R.string.back), Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f))
+        }
+        Text(
+            path,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -1450,6 +1371,11 @@ private fun SessionRow(
     onRename: () -> Unit,
     onDelete: () -> Unit,
     networkActionsEnabled: Boolean,
+    onArchive: () -> Unit,
+    archiveEnabled: Boolean,
+    onMove: (() -> Unit)?,
+    onTerminal: () -> Unit,
+    onWorkspace: (() -> Unit)?,
 ) {
     val isAmoled = isAmoledTheme()
     val clipboardManager = androidx.compose.ui.platform.LocalClipboardManager.current
@@ -1521,8 +1447,6 @@ private fun SessionRow(
                         DropdownMenu(
                             expanded = showActions,
                             onDismissRequest = { showActions = false },
-                            modifier = Modifier.appPopupBorder(),
-                            containerColor = appPopupContainerColor(),
                         ) {
                             if (dev.minios.ocremote.ui.components.LocalSessionFeatures.current.favorites) DropdownMenuItem(
                                 text = {
@@ -1602,6 +1526,26 @@ private fun SessionRow(
                                 },
                             )
                             DropdownMenuItem(
+                                text = { Text(stringResource(if (item.session.isArchived) R.string.session_restore else R.string.session_archive)) },
+                                leadingIcon = { Icon(if (item.session.isArchived) Lucide.ArchiveRestore else Lucide.Archive, null) },
+                                enabled = archiveEnabled,
+                                onClick = { showActions = false; onArchive() },
+                            )
+                            if (onMove != null) DropdownMenuItem(
+                                text = { Text(stringResource(R.string.session_move)) },
+                                leadingIcon = { Icon(Lucide.FolderInput, null) },
+                                enabled = networkActionsEnabled,
+                                onClick = { showActions = false; onMove() },
+                            )
+                             DropdownMenuItem(
+                                text = { Text(stringResource(R.string.tool_terminal)) },
+                                leadingIcon = { Icon(Lucide.Terminal, null) }, enabled = networkActionsEnabled,
+                                 onClick = { showActions = false; onTerminal() },
+                             )
+                             if (onWorkspace != null) DropdownMenuItem(text = { Text(stringResource(R.string.legacy_workspaces_title)) },
+                                 leadingIcon = { Icon(Lucide.Boxes, null) }, enabled = networkActionsEnabled,
+                                 onClick = { showActions = false; onWorkspace() })
+                            DropdownMenuItem(
                                 text = { Text(stringResource(R.string.delete), color = MaterialTheme.colorScheme.error) },
                                 leadingIcon = {
                                     Icon(
@@ -1670,14 +1614,16 @@ internal fun SessionCategoryPickerDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .heightIn(max = 360.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .verticalScroll(rememberScrollState())
+                    .selectableGroup(),
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .clickable { onSelect(null) }
+                        .selectable(selected = selectedCategoryId == null, role = Role.RadioButton) { onSelect(null) }
                         .padding(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1693,7 +1639,9 @@ internal fun SessionCategoryPickerDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
-                            .clickable { onSelect(category.id) }
+                            .selectable(selected = selectedCategoryId == category.id, role = Role.RadioButton) {
+                                onSelect(category.id)
+                            }
                             .padding(12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {

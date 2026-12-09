@@ -95,7 +95,7 @@ jobs:
         id: build
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:assembleDebug :app:testDebugUnitTest
+          ./gradlew :app:assembleFullDebug :app:testFullDebugUnitTest
 
       - name: Create pull request
         if: steps.merge.outputs.result == 'clean'
@@ -143,6 +143,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          OPEN_ISSUES=$(gh issue list --label upstream-sync --state open --json number --jq 'length')
+          if [ "$OPEN_ISSUES" -gt 0 ]; then
+            echo "An upstream-sync issue is already open; skipping duplicate."
+            exit 0
+          fi
           echo "The weekly sync with upstream could not merge cleanly." > issue-body.md
           echo "" >> issue-body.md
           echo "Conflicted files:" >> issue-body.md
@@ -165,6 +170,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          OPEN_ISSUES=$(gh issue list --label upstream-sync --state open --json number --jq 'length')
+          if [ "$OPEN_ISSUES" -gt 0 ]; then
+            echo "An upstream-sync issue is already open; skipping duplicate."
+            exit 0
+          fi
           echo "The upstream merge applied cleanly, but a later step failed (build, tests, push, or PR creation)." > issue-body.md
           echo "" >> issue-body.md
           echo "Run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >> issue-body.md

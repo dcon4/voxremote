@@ -8,30 +8,62 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import java.io.IOException
 import io.ktor.http.isSuccess
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.serialization.json.*
 import java.util.concurrent.ConcurrentHashMap
 
 enum class ServerProtocol { V1, V2 }
 
+internal data class ServerProtocolMetadata(val protocol: ServerProtocol, val persistentPty: Boolean?)
+
+internal fun JsonObject.persistentPtyCapability(): Boolean? =
+    ((get("capabilities") as? JsonObject)?.get("persistentPty") as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+
 /** Negotiate per connection, including credentials, without persisting authentication data. */
 object ServerProtocolRegistry {
-    private data class Entry(val protocol: ServerProtocol, val expiresAt: Long)
+    private data class Entry(val metadata: ServerProtocolMetadata, val expiresAt: Long)
     private val entries = ConcurrentHashMap<ServerConnection, Entry>()
     private val locks = ConcurrentHashMap<ServerConnection, Mutex>()
+    private val _confirmedProtocols = MutableStateFlow<Map<ServerConnection, ServerProtocol>>(emptyMap())
+    val confirmedProtocols = _confirmedProtocols.asStateFlow()
     private const val CACHE_TTL_MS = 60_000L
 
-    fun knownProtocol(conn: ServerConnection): ServerProtocol? = entries[conn]?.protocol
+    fun knownProtocol(conn: ServerConnection): ServerProtocol? = entries[conn]?.metadata?.protocol
+    internal fun freshMetadata(conn: ServerConnection): ServerProtocolMetadata? =
+        entries[conn]?.takeIf { it.expiresAt > System.currentTimeMillis() }?.metadata
 
-    suspend fun resolve(httpClient: HttpClient, json: Json, conn: ServerConnection): ServerProtocol {
-        entries[conn]?.takeIf { it.expiresAt > System.currentTimeMillis() }?.let { return it.protocol }
+    fun knownPersistentPty(conn: ServerConnection): Boolean? = freshMetadata(conn)?.persistentPty
+    internal fun observePersistentPty(conn: ServerConnection, available: Boolean?) {
+        entries.computeIfPresent(conn) { _, entry ->
+            if (entry.metadata.protocol != ServerProtocol.V2) entry
+            else entry.copy(metadata = entry.metadata.copy(persistentPty = available))
+        }
+    }
+
+    suspend fun resolve(httpClient: HttpClient, json: Json, conn: ServerConnection, refresh: Boolean = false, current: () -> Boolean = { true }): ServerProtocol =
+        resolveMetadata(httpClient, json, conn, refresh, current).protocol
+
+    internal suspend fun resolveMetadata(
+        httpClient: HttpClient,
+        json: Json,
+        conn: ServerConnection,
+        refresh: Boolean = false,
+        current: () -> Boolean = { true },
+    ): ServerProtocolMetadata {
+        if (!refresh) freshMetadata(conn)?.let { return it }
         return locks.getOrPut(conn) { Mutex() }.withLock {
-            entries[conn]?.takeIf { it.expiresAt > System.currentTimeMillis() }?.let { return@withLock it.protocol }
+            if (!refresh) freshMetadata(conn)?.let { return@withLock it }
             val (status, info) = probe(httpClient, json, conn, "/api/info")
-            if (status.value == 401 || status.value == 403) {
+            if (status.value == 401) {
                 throw ServerAuthenticationException(status.value)
             }
             val version = (info?.get("version") as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
@@ -56,8 +88,13 @@ object ServerProtocolRegistry {
                 }
                 ServerProtocol.V1
             }
-            entries[conn] = Entry(protocol, System.currentTimeMillis() + CACHE_TTL_MS)
-            protocol
+            val persistentPty = if (protocol == ServerProtocol.V2) info?.persistentPtyCapability() else null
+            currentCoroutineContext().ensureActive()
+            if (!current()) throw CancellationException("Server connection changed during protocol resolution")
+            val metadata = ServerProtocolMetadata(protocol, persistentPty)
+            entries[conn] = Entry(metadata, System.currentTimeMillis() + CACHE_TTL_MS)
+            _confirmedProtocols.update { it + (conn to protocol) }
+            metadata
         }
     }
 
@@ -88,5 +125,6 @@ object ServerProtocolRegistry {
     internal fun clear() {
         entries.clear()
         locks.clear()
+        _confirmedProtocols.value = emptyMap()
     }
 }

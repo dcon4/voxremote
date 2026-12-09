@@ -17,12 +17,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import com.google.accompanist.swiperefresh.SwipeRefresh
+import com.google.accompanist.swiperefresh.SwipeRefreshIndicator
 import com.google.accompanist.swiperefresh.rememberSwipeRefreshState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import kotlinx.coroutines.flow.SharedFlow
 import dev.minios.ocremote.ui.components.ServerConnectionBanner
+import dev.minios.ocremote.distribution.WebOriginPolicy
+import dev.minios.ocremote.BuildConfig
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import kotlinx.coroutines.launch
+import dev.minios.ocremote.R
 
 /**
  * WebView Screen - loads the remote OpenCode Web UI
@@ -45,10 +53,11 @@ fun WebViewScreen(
     password: String,
     serverName: String,
     initialPath: String = "",
-    navigateUrlFlow: SharedFlow<String>? = null,
+    navigateUrlFlow: kotlinx.coroutines.flow.Flow<String>? = null,
     isServerConnected: Boolean = true,
     isServerConnecting: Boolean = false,
     onConnectServer: () -> Unit = {},
+    canConnectServer: Boolean = true,
     onNavigateBack: () -> Unit
 ) {
     // Build the full URL: serverUrl + initialPath (for session deep-links)
@@ -60,14 +69,17 @@ fun WebViewScreen(
         }
     }
     
-    Log.d("WebViewScreen", "Composable invoked: serverUrl=$serverUrl, initialPath=$initialPath, fullUrl=$fullUrl")
-    var webView by remember { mutableStateOf<WebView?>(null) }
+    var webView by remember(serverUrl, username, password) { mutableStateOf<WebView?>(null) }
     var isLoading by remember { mutableStateOf(true) }
     var isRefreshing by remember { mutableStateOf(false) }
-    var hasLoadedAnyUrl by remember(fullUrl) { mutableStateOf(false) }
-    var needsOnlineReload by remember(fullUrl) { mutableStateOf(true) }
-    var reconnectUrl by remember(fullUrl) { mutableStateOf(fullUrl) }
+    var hasLoadedAnyUrl by remember(fullUrl, username, password) { mutableStateOf(false) }
+    var needsOnlineReload by remember(fullUrl, username, password) { mutableStateOf(true) }
+    var reconnectUrl by remember(fullUrl, username, password) { mutableStateOf(fullUrl) }
     val currentServerConnected by rememberUpdatedState(isServerConnected)
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
 
     // File chooser support for <input type="file"> in WebView
     var fileChooserCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
@@ -89,17 +101,44 @@ fun WebViewScreen(
             null
         }
     }
+
+    val client = remember(serverUrl, username, password) {
+        ScopedWebViewClient(serverUrl, username, password, authHeader,
+            onStarted = { url ->
+                if (currentServerConnected) {
+                    reconnectUrl = url
+                    needsOnlineReload = true
+                }
+                isLoading = true
+            },
+            onFinished = { onlineSuccess ->
+                if (onlineSuccess && currentServerConnected) needsOnlineReload = false
+                isLoading = false
+                isRefreshing = false
+            },
+            openExternal = { context.startActivity(it) },
+            onExternalFailure = { url, error ->
+                Log.e("WebViewScreen", "Browser navigation failed (${error.javaClass.simpleName})")
+                scope.launch {
+                    if (snackbar.showSnackbar(context.getString(R.string.web_opening_failed),
+                            context.getString(R.string.artifact_copy_url)) == SnackbarResult.ActionPerformed) {
+                        clipboard.setText(AnnotatedString(url))
+                    }
+                }
+            },
+        )
+    }
     
     // Listen for navigation events from deep-links (notification taps while WebView is open)
     LaunchedEffect(navigateUrlFlow, isServerConnected) {
         navigateUrlFlow?.collect { newUrl ->
+            if (!WebOriginPolicy.allows(serverUrl, newUrl)) return@collect
+            reconnectUrl = newUrl
+            needsOnlineReload = true
             if (!isServerConnected) return@collect
-            Log.i("WebViewScreen", "Deep-link navigation received: $newUrl")
+            Log.i("WebViewScreen", "Session deep-link navigation received")
             webView?.let { wv ->
-                val headers = authHeader?.let { mapOf("Authorization" to it) } ?: emptyMap()
-                reconnectUrl = newUrl
-                needsOnlineReload = true
-                wv.loadUrl(newUrl, headers)
+                client.load(wv, newUrl, online = true)
                 hasLoadedAnyUrl = true
             }
         }
@@ -110,31 +149,29 @@ fun WebViewScreen(
         if (!isServerConnected) return
         webView?.let { wv ->
             isRefreshing = true
-            val headers = authHeader?.let { mapOf("Authorization" to it) } ?: emptyMap()
             reconnectUrl = serverUrl
             needsOnlineReload = true
-            wv.loadUrl(serverUrl, headers)
+            client.load(wv, serverUrl, online = true)
             hasLoadedAnyUrl = true
         }
     }
 
-    LaunchedEffect(isServerConnected, webView, fullUrl, authHeader) {
+    LaunchedEffect(isServerConnected, webView, fullUrl, client) {
         val currentWebView = webView ?: return@LaunchedEffect
         if (isServerConnected) {
             currentWebView.settings.cacheMode = WebSettings.LOAD_DEFAULT
             currentWebView.resumeTimers()
             currentWebView.onResume()
             if (needsOnlineReload) {
-                currentWebView.loadUrl(reconnectUrl, authHeader?.let { mapOf("Authorization" to it) }.orEmpty())
+                client.load(currentWebView, reconnectUrl, online = true)
                 hasLoadedAnyUrl = true
             }
         } else {
             if (!hasLoadedAnyUrl) {
-                currentWebView.settings.cacheMode = WebSettings.LOAD_CACHE_ONLY
-                currentWebView.loadUrl(fullUrl, authHeader?.let { mapOf("Authorization" to it) }.orEmpty())
+                client.load(currentWebView, fullUrl, online = false)
                 hasLoadedAnyUrl = true
             } else {
-                currentWebView.stopLoading()
+                client.offline(currentWebView)
             }
             currentWebView.onPause()
             currentWebView.pauseTimers()
@@ -143,13 +180,9 @@ fun WebViewScreen(
         }
     }
 
-    // Handle system back button: go back in WebView history, or exit if at root
+    // Handle system Back using real web navigation, or exit at the app-owned web root.
     BackHandler {
-        if (webView?.canGoBack() == true) {
-            webView?.goBack()
-        } else {
-            onNavigateBack()
-        }
+        if (webView?.let(client::goBack) != true) onNavigateBack()
     }
 
     Column(
@@ -159,13 +192,21 @@ fun WebViewScreen(
             .statusBarsPadding()
     ) {
         if (!isServerConnected) {
-            ServerConnectionBanner(connecting = isServerConnecting, onConnect = onConnectServer)
+            ServerConnectionBanner(connecting = isServerConnecting, onConnect = onConnectServer, canConnect = canConnectServer)
         }
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
         SwipeRefresh(
             state = rememberSwipeRefreshState(isRefreshing),
             onRefresh = { refresh() },
             swipeEnabled = isServerConnected,
+            indicator = { state, trigger ->
+                SwipeRefreshIndicator(
+                    state = state,
+                    refreshTriggerDistance = trigger,
+                    backgroundColor = MaterialTheme.colorScheme.surface,
+                    contentColor = MaterialTheme.colorScheme.primary,
+                )
+            },
         ) {
             Box(
                 modifier = Modifier
@@ -174,7 +215,7 @@ fun WebViewScreen(
                     .imePadding()  // Shrink when keyboard appears
             ) {
             // WebView
-            AndroidView(
+            key(client) { AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { context ->
                     @SuppressLint("SetJavaScriptEnabled")
@@ -190,7 +231,8 @@ fun WebViewScreen(
                             databaseEnabled = true
                             allowContentAccess = true
                             allowFileAccess = false
-                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            mixedContentMode = if (BuildConfig.IS_PLAY) WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                else WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                             useWideViewPort = true
                             loadWithOverviewMode = true
                             setSupportZoom(true)
@@ -204,62 +246,7 @@ fun WebViewScreen(
                             userAgentString = "$userAgentString OpenCodeAndroid/1.0"
                         }
 
-                        webViewClient = object : WebViewClient() {
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                Log.d("WebViewScreen", "Page load started")
-                                url?.let { reconnectUrl = it }
-                                if (currentServerConnected) needsOnlineReload = true
-                                isLoading = true
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                Log.d("WebViewScreen", "Page load finished")
-                                if (currentServerConnected) needsOnlineReload = false
-                                isLoading = false
-                                isRefreshing = false
-                            }
-
-                            override fun onReceivedHttpAuthRequest(
-                                view: WebView?,
-                                handler: HttpAuthHandler?,
-                                host: String?,
-                                realm: String?
-                            ) {
-                                Log.d("WebViewScreen", "HTTP Auth requested for host=$host, realm=$realm")
-                                if (username.isNotBlank()) {
-                                    handler?.proceed(username, password)
-                                } else {
-                                    handler?.cancel()
-                                }
-                            }
-
-                            override fun onReceivedError(
-                                view: WebView?,
-                                request: WebResourceRequest?,
-                                error: WebResourceError?
-                            ) {
-                                Log.e("WebViewScreen", "Page load failed (code=${error?.errorCode})")
-                                // Only handle main frame errors
-                                if (request?.isForMainFrame == true) {
-                                    isLoading = false
-                                    isRefreshing = false
-                                }
-                            }
-
-                            // Stay inside the WebView for same-origin navigation
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView?,
-                                request: WebResourceRequest?
-                            ): Boolean {
-                                val requestUrl = request?.url?.toString() ?: return false
-                                // Stay in WebView for same-origin requests
-                                if (requestUrl.startsWith(serverUrl)) {
-                                    return false
-                                }
-                                // Also stay for relative URLs (they resolve to same origin)
-                                return false
-                            }
-                        }
+                        webViewClient = client
 
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -293,8 +280,9 @@ fun WebViewScreen(
                     webView = wv
                     wv
                 },
-                update = { /* WebView state is managed internally */ }
-            )
+                update = { /* WebView state is managed internally */ },
+                onRelease = { it.stopLoading(); it.destroy() },
+            ) }
 
             if (!isServerConnected) {
                 Box(
@@ -310,7 +298,7 @@ fun WebViewScreen(
 
             // Loading indicator overlay
             if (isLoading) {
-                LinearProgressIndicator(
+                dev.minios.ocremote.ui.components.LoadingLine(
                     modifier = Modifier
                         .fillMaxWidth()
                         .align(Alignment.TopCenter),
@@ -318,6 +306,7 @@ fun WebViewScreen(
                     trackColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
                 )
             }
+            dev.minios.ocremote.ui.components.AppSnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
         }
     }
     }

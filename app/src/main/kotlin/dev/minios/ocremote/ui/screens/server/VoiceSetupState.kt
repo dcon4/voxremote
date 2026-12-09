@@ -1,0 +1,101 @@
+package dev.minios.ocremote.ui.screens.server
+
+import dev.minios.ocremote.domain.model.Session
+import dev.minios.ocremote.data.voice.VoiceCodingTarget
+import dev.minios.ocremote.data.voice.VoiceCredentialSource
+import dev.minios.ocremote.data.voice.VoiceEngine
+import dev.minios.ocremote.data.voice.VoiceOptions
+import dev.minios.ocremote.data.voice.VoiceAssistantScope
+import dev.minios.ocremote.data.voice.VoiceAssistantGrant
+
+// UI source aliases keep existing callers compatible while the runtime uses the domain contract.
+typealias VoiceSessionLaunch = dev.minios.ocremote.domain.model.VoiceSessionLaunch
+internal typealias VoiceLaunchProcess = dev.minios.ocremote.domain.model.VoiceLaunchProcess
+
+data class VoiceSetupState(
+    val mediaServerName: String? = null,
+    val launch: VoiceSessionLaunch? = null,
+    val sessionTitle: String? = null,
+    val sessionNavigationAvailable: Boolean = false,
+    val targetLoading: Boolean = false,
+    val targetProblem: VoiceCodingProblem? = null,
+    val preferencesLoaded: Boolean = false,
+    val preferenceError: Boolean = false,
+    val preferredModel: String? = null,
+    val voiceOptions: VoiceOptions = VoiceOptions(),
+    val editing: Boolean = false,
+    val proxyEditable: Boolean = true,
+    val proxy: dev.minios.ocremote.data.voice.VoiceProxyStatus = dev.minios.ocremote.data.voice.VoiceProxyStatus(),
+)
+
+/** A session launch is context only. The assistant always controls the whole application. */
+internal fun voiceSetupGrant() = VoiceAssistantGrant(VoiceAssistantScope.APPLICATION)
+
+/** API readiness is independent of the entry session and any OpenCode connection. */
+internal fun voiceCanFinishSetup(
+    setup: VoiceSetupState,
+    state: VoiceUiState,
+    phone: VoicePhoneAccessState,
+): Boolean {
+    if (!setup.preferencesLoaded || setup.targetLoading || state.phase != VoicePhase.IDLE) return false
+    if (VoiceEngine.of(state.selected.orEmpty()) != VoiceEngine.LIVE) return false
+    if (!state.loaded || state.selected == null || state.transport !in state.transports ||
+        setup.preferredModel != null && setup.preferredModel != state.selected) return false
+    if (state.models.none { it.model == state.selected && it.available && VoiceEngine.of(it.model) != null }) return false
+    return state.credentialSource == VoiceCredentialSource.PHONE_OPENAI_KEY && phone.ready && state.credentialReady
+}
+
+/** Imported IDs may collide across servers. Never infer a current/first session as a substitute. */
+internal fun selectedVoiceSession(serverId: String, sessionId: String, sessions: List<Session>): Session? =
+    sessions.singleOrNull { it.serverId == serverId && it.id == sessionId && it.time.archived == null }
+
+internal fun voiceLaunchProblem(
+    launch: VoiceSessionLaunch,
+    sessions: List<Session>,
+    configurationRevision: Long,
+    locationRevision: Long,
+): VoiceCodingProblem? {
+    if (!launch.hasOriginalIdentity()) return VoiceCodingProblem.CHANGED
+    if (launch.processIdentity != VoiceLaunchProcess.identity) return VoiceCodingProblem.CHANGED
+    val session = selectedVoiceSession(launch.serverId, launch.sessionId, sessions)
+        ?: return VoiceCodingProblem.DELETED
+    if (session.isVoiceReasoning) return VoiceCodingProblem.UNSUPPORTED
+    return if (launch.directory.isBlank() || launch.configurationRevision != configurationRevision ||
+        launch.locationRevision != locationRevision || session.directory != launch.directory ||
+        session.workspaceId != launch.workspaceId || session.time.created != launch.sessionCreatedAt ||
+        session.projectId != launch.sessionProjectId) VoiceCodingProblem.CHANGED else null
+}
+
+private fun VoiceSessionLaunch.hasOriginalIdentity() =
+    sessionCreatedAt != null && sessionCreatedAt >= 0 && !sessionProjectId.isNullOrBlank()
+
+/** A missing/moved/replaced target is retired, even if the same ID/path later reappears. */
+internal class VoiceSessionGuard(private val launch: VoiceSessionLaunch) {
+    private var retired: VoiceCodingProblem? = null
+
+    @Synchronized
+    fun retire(problem: VoiceCodingProblem): VoiceCodingProblem {
+        if (problem in setOf(VoiceCodingProblem.CHANGED, VoiceCodingProblem.DELETED)) retired = problem
+        return retired ?: problem
+    }
+
+    @Synchronized
+    fun check(sessions: List<Session>, configurationRevision: Long, locationRevision: Long): VoiceCodingProblem? {
+        retired?.let { return it }
+        voiceLaunchProblem(launch, sessions, configurationRevision, locationRevision)?.let { return retire(it) }
+        return null
+    }
+
+    /** Authoritative selection must match the menu's original identity, not just its own preflight. */
+    @Synchronized
+    fun checkSelected(target: VoiceCodingTarget): VoiceCodingProblem? {
+        retired?.let { return it }
+        if (!launch.hasOriginalIdentity() || launch.processIdentity != VoiceLaunchProcess.identity ||
+            target.serverId != launch.serverId || target.sessionId != launch.sessionId ||
+            target.directory != launch.directory || target.revision.configurationRevision != launch.configurationRevision ||
+            !target.revision.matchesConfiguration || !target.revision.connected ||
+            target.identity.created != launch.sessionCreatedAt || target.identity.projectId != launch.sessionProjectId)
+            return retire(VoiceCodingProblem.CHANGED)
+        return null
+    }
+}

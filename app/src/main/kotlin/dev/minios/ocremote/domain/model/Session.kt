@@ -24,6 +24,10 @@ data class Session(
     val revert: Revert? = null,
     val agent: String? = null,
     val model: Model? = null,
+    @kotlinx.serialization.Transient val serverId: String? = null,
+    /** Last terminal execution outcome, recorded at time.idle; never inferred from parent tools. */
+    val outcome: String? = null,
+    val metadata: SessionMetadata = SessionMetadata(),
 ) {
     @Serializable
     data class Model(
@@ -37,7 +41,10 @@ data class Session(
         val created: Long,
         val updated: Long,
         val compacting: Long? = null,
-        val archived: Long? = null
+        val archived: Long? = null,
+        val busy: Long? = null,
+        val idle: Long? = null,
+        val viewed: Long? = null,
     )
 
     @Serializable
@@ -81,16 +88,7 @@ data class Session(
 
     val isArchived: Boolean
         get() = time.archived != null
-}
 
-/**
- * Session with its current status and last message.
- */
-data class SessionWithStatus(
-    val session: Session,
-    val status: SessionStatus,
-    val lastMessageData: MessageWithParts? = null
-) {
-    val lastMessage: MessageWithParts?
-        get() = lastMessageData
+    val isVoiceReasoning: Boolean
+        get() = metadata.ocRemoteVoiceReasoning
 }
