@@ -21,6 +21,7 @@ import dev.minios.ocremote.ui.screens.sessions.SessionDetailsUiState
 import dev.minios.ocremote.ui.screens.terminal.PersistentTerminalManager
 import dev.minios.ocremote.ui.screens.terminal.PersistentTerminalUiState
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharedFlow
 
 internal data class ChatPresentationState(
     val conversation: ChatUiState,
@@ -135,6 +136,23 @@ internal class ChatSessionActions(
     val openSavedFork: (String) -> Unit,
     val manageModels: () -> Unit,
     val rename: (String, (Boolean) -> Unit) -> Unit,
+)
+
+/**
+ * Fork voice hand-off: notification "Listen" triggers, dictation-active
+ * mirroring (barge-in), listen duration, and spoken-reply actions.
+ * Wired from ChatViewModel in ChatRoute; defaults keep previews/tests inert.
+ */
+internal class ChatVoiceActions(
+    val micTrigger: SharedFlow<Unit>,
+    val consumeMicTrigger: () -> Unit,
+    val startMicFlag: androidx.lifecycle.LiveData<Boolean>,
+    val clearStartMic: () -> Unit,
+    val setMicActive: (Boolean) -> Unit,
+    val announceListening: (() -> Unit) -> Unit,
+    val listenSeconds: Int,
+    val setViewedReply: (String?) -> Unit,
+    val speakReply: (String) -> Unit,
 )
 
 internal data class ChatTerminalState(

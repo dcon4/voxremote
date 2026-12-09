@@ -42,6 +42,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlin.math.abs
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -328,6 +329,7 @@ internal fun ChatScreen(
     session: ChatSessionActions,
     terminal: ChatTerminalActions,
     dialogs: ChatDialogActions,
+    voice: ChatVoiceActions,
     tabsOverlayVisible: Boolean,
     desktopTabsVisible: Boolean,
     onTerminalFocusChange: (Boolean) -> Unit,
@@ -1209,16 +1211,16 @@ internal fun ChatScreen(
 
     fun requestDictationStart() {
         // Barge-in: any spoken reply stops the moment the mic opens.
-        viewModel.setMicActive(true)
+        voice.setMicActive(true)
         // Optional "Listening" cue, then open the mic.
-        viewModel.announceListening { dictationStartRequests++ }
+        voice.announceListening { dictationStartRequests++ }
     }
 
     // Notification "Listen" action (replay=1 so a cold start is not lost).
     LaunchedEffect(Unit) {
-        viewModel.micTrigger.collect {
+        voice.micTrigger.collect {
             Log.i("ChatScreen", "Mic trigger collected via flow")
-            viewModel.consumeMicTrigger()
+            voice.consumeMicTrigger()
             requestDictationStart()
         }
     }
@@ -1227,12 +1229,12 @@ internal fun ChatScreen(
     // LiveData, which notifies on the caller's thread. This works even when
     // the flow's collector is stalled behind a paused frame clock (screen off).
     DisposableEffect(Unit) {
-        val startMicFlag = viewModel.startMicFlag
+        val startMicFlag = voice.startMicFlag
         Log.i("ChatScreen", "Mic observer registered value=${startMicFlag.value}")
         val observer = androidx.lifecycle.Observer<Boolean> { value ->
             if (value == true) {
                 Log.i("ChatScreen", "Mic trigger received via saved state")
-                viewModel.clearStartMic()
+                voice.clearStartMic()
                 requestDictationStart()
             }
         }
@@ -1241,10 +1243,9 @@ internal fun ChatScreen(
     }
 
     DisposableEffect(Unit) {
-        onDispose { viewModel.setMicActive(false) }
+        onDispose { voice.setMicActive(false) }
     }
 
-    val voiceListenSeconds by viewModel.voiceListenSeconds.collectAsState()
 
     CompositionLocalProvider(
         LocalChatFontSize provides preferences.chatFontSize,
@@ -1583,8 +1584,8 @@ internal fun ChatScreen(
                 dictationEnabled = !tabsOverlayVisible && !showSendConfirmDialog,
                 dictationToggleMode = preferences.dictationToggleMode,
                 dictationStartRequests = dictationStartRequests,
-                dictationListenSeconds = voiceListenSeconds,
-                onDictationActiveChange = { active -> viewModel.setMicActive(active) },
+                dictationListenSeconds = voice.listenSeconds,
+                onDictationActiveChange = { active -> voice.setMicActive(active) },
                 onDictationFailure = { reason ->
                     coroutineScope.launch {
                         snackbarHostState.showSnackbar(context.getString(dictationFailureMessage(reason)))
@@ -2086,7 +2087,7 @@ internal fun ChatScreen(
                                     }
                                 }
                                 if (bestKey != null) {
-                                    viewModel.setViewedReply(turnTextByKey[bestKey])
+                                    voice.setViewedReply(turnTextByKey[bestKey])
                                 }
                             }
                     }
@@ -2232,7 +2233,7 @@ internal fun ChatScreen(
                                         val replyText = chatTurn.messages.flatMap { it.parts }
                                             .filterIsInstance<Part.Text>()
                                             .joinToString("\n") { it.text }
-                                        viewModel.speakReplyText(replyText)
+                                        voice.speakReply(replyText)
                                     }
                                 },
                             )

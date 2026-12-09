@@ -354,6 +354,17 @@ internal fun ChatRoute(
             documents = documents,
             snackbarHostState = snackbar,
             markdownLinks = markdownLinks,
+            voice = ChatVoiceActions(
+                micTrigger = viewModel.micTrigger,
+                consumeMicTrigger = viewModel::consumeMicTrigger,
+                startMicFlag = viewModel.startMicFlag,
+                clearStartMic = viewModel::clearStartMic,
+                setMicActive = viewModel::setMicActive,
+                announceListening = viewModel::announceListening,
+                listenSeconds = viewModel.voiceListenSeconds.collectAsState().value,
+                setViewedReply = viewModel::setViewedReply,
+                speakReply = viewModel::speakReplyText,
+            ),
             composer = ChatComposerActions(
                 revertedDrafts = viewModel.revertedDraftEvent,
                 updateDraftText = viewModel::updateDraftText,
