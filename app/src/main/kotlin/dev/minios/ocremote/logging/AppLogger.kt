@@ -35,7 +35,7 @@ object AppLogger {
         },
     )
     @Volatile private var repository: DiagnosticLogRepository? = null
-    @Volatile private var minimumLevel = DiagnosticLogRepository.LOG_OFF
+    @Volatile private var minimumLevel = "INFO"
 
     fun initialize(logRepository: DiagnosticLogRepository) {
         if (repository != null) return

@@ -108,12 +108,14 @@ class DiagnosticLogRepository @Inject constructor(
         }
     }
 
+    // Fork: logging defaults ON (INFO) so debug logs are always useful when
+    // the user shares them; the level can still be lowered in Diagnostics.
     internal fun logLevelFrom(preferences: Preferences): String =
-        preferences[logLevelKey]?.takeIf(LOG_LEVELS::contains) ?: LOG_OFF
+        preferences[logLevelKey]?.takeIf(LOG_LEVELS::contains) ?: "INFO"
 
     internal fun applyLogLevelTo(preferences: MutablePreferences, level: String?) {
         if (level != null) {
-            preferences[logLevelKey] = level.takeIf(LOG_LEVELS::contains) ?: LOG_OFF
+            preferences[logLevelKey] = level.takeIf(LOG_LEVELS::contains) ?: "INFO"
         }
     }
 
