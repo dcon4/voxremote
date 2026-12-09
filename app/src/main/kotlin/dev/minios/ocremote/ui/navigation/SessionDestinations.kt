@@ -317,6 +317,9 @@ internal fun NavGraphBuilder.sessionDestinations(
                 ?.distinctUntilChanged()
         }?.collectAsState(initial = false)?.value == true
         val voiceConfigured = voiceAssistantConfigured?.collectAsState(initial = false)?.value == true
+        // Fork: upstream voice assistant stays hidden until the user opts in via
+        // Settings -> Experimental features. Our dictation is the default voice UI.
+        val experimentalVoiceEnabled = settings.additionalApiFeatures.collectAsState(initial = false).value
         val readSession = sessions().singleOrNull {
             it.serverId == serverId && it.id == sessionId && it.parentId == null &&
                 !it.isArchived && !it.isVoiceReasoning
@@ -327,7 +330,7 @@ internal fun NavGraphBuilder.sessionDestinations(
             requestedTabAction = chrome.requestedTabAction(key),
             onTabActionHandled = { chrome.onTabActionHandled(key) },
             onOpenAppSettings = { nav.navigate(Screen.Settings.route) { launchSingleTop = true } },
-            voiceAssistantAvailable = activeVoiceCall || voiceConfigured,
+            voiceAssistantAvailable = experimentalVoiceEnabled && (activeVoiceCall || voiceConfigured),
             onVoiceControl = { target ->
                 if (nav.currentBackStackEntry?.id == entry.id) openVoice(target)
             },

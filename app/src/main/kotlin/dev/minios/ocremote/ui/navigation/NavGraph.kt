@@ -238,11 +238,14 @@ internal fun NavGraph(
     val openTabs = workspace.tabs
     val currentEntry by navController.currentBackStackEntryAsState()
     val voiceOpening = remember(navController) { VoiceDialogOpening() }
+    val experimentalVoiceEnabled by settingsRepository.additionalApiFeatures.collectAsState(initial = false)
     fun openVoice(
         launch: dev.minios.ocremote.ui.screens.server.VoiceSessionLaunch? = null,
         entrance: VoiceOrbEntrance? = null,
     ) {
         val active = voiceCallRuntime?.state?.value?.takeIf { voiceCallRuntime.isCurrent(it.id) }
+        // Fork: upstream voice assistant is opt-in via Settings -> Experimental features.
+        if (!experimentalVoiceEnabled && active == null) return
         val idle = voiceOwners?.idlePresentation?.value?.takeIf { voiceOwners.isCurrent(it) }
         voiceOpening.navigate(navController, voiceRouteForRequest(active, launch, idle), entrance)
     }
