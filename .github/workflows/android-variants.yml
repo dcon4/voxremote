@@ -38,11 +38,12 @@ jobs:
       - name: Verify CI helpers offline
         run: python3 scripts/ci_android_selftest.py
 
-      - name: Build and check both debug variants without release secrets
+      # Fork: full variant only (play flavor is not built or shipped by this fork).
+      - name: Build and check full debug variant without release secrets
         run: |
           chmod +x ./gradlew
-          ./gradlew --no-daemon :app:assembleFullDebug :app:assemblePlayDebug :app:bundlePlayDebug \
-            :app:testFullDebugUnitTest :app:testPlayDebugUnitTest :app:lintFullDebug :app:lintPlayDebug
+          ./gradlew --no-daemon :app:assembleFullDebug \
+            :app:testFullDebugUnitTest :app:lintFullDebug
 
       - name: Check debug packages and native packaging
         env:
@@ -52,10 +53,6 @@ jobs:
           set -euo pipefail
           python3 scripts/ci_verify_android.py verify app/build/outputs/apk/full/debug/app-full-debug.apk \
             --flavor full --debug --version "$VERSION" --version-code "$VERSION_CODE"
-          python3 scripts/ci_verify_android.py verify app/build/outputs/apk/play/debug/app-play-debug.apk \
-            --flavor play --debug --version "$VERSION" --version-code "$VERSION_CODE"
-          python3 scripts/ci_verify_android.py verify app/build/outputs/bundle/playDebug/app-play-debug.aab \
-            --flavor play --debug --version "$VERSION" --version-code "$VERSION_CODE" --bundletool "$RUNNER_TEMP/bundletool.jar"
 
       - name: Retain debug-only test artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -63,7 +60,5 @@ jobs:
           name: oc-remote-debug-smoke-${{ github.sha }}
           path: |
             app/build/outputs/apk/full/debug/app-full-debug.apk
-            app/build/outputs/apk/play/debug/app-play-debug.apk
-            app/build/outputs/bundle/playDebug/app-play-debug.aab
           if-no-files-found: error
           retention-days: 7

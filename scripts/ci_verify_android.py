@@ -66,7 +66,7 @@ def download_bundletool(destination):
 
 def check_manifest(xml, flavor, debug, version, version_code, base=True):
     root = ET.fromstring(xml)
-    package = "dev.minios.ocremote" + (".play" if flavor == "play" else "")
+    package = "com.dcon4.voxremote" + (".play" if flavor == "play" else "")
     package += ".debug" if debug else ""
     require(root.tag == "manifest", "Missing manifest root")
     require(root.get("package") == package, f"Manifest package must be {package}")

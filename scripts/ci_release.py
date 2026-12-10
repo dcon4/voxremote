@@ -36,7 +36,7 @@ def validate_metadata(root, publish):
         require(manifest.get("releaseUrl") == f"https://github.com/{repository}/releases/tag/v{version}",
                 "Source update.json releaseUrl mismatch")
         if "packageName" in manifest:
-            require(manifest["packageName"] == "dev.minios.ocremote", "Update feed must remain full-only")
+            require(manifest["packageName"] == "com.dcon4.voxremote", "Update feed must remain full-only")
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a") as stream:
@@ -105,12 +105,12 @@ def prepare_signing(root):
 def write_feed(root):
     version, code = metadata(root)
     repository = os.environ["GITHUB_REPOSITORY"]
-    name = f"oc-remote-{version}.apk"
+    name = f"voxremote-{version}.apk"
     apk = root / "release-artifacts" / name
     require(apk.is_file(), "Missing staged full APK; refusing to use another flavor")
     feed = {"versionName": version, "versionCode": code,
             "releaseUrl": f"https://github.com/{repository}/releases/tag/v{version}",
-            "packageName": "dev.minios.ocremote",
+            "packageName": "com.dcon4.voxremote",
             "apkUrl": f"https://github.com/{repository}/releases/download/v{version}/{name}",
             "sha256": sha256(apk)}
     with (root / "release-artifacts/update.json").open("w") as stream:

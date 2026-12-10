@@ -24,7 +24,7 @@ FIXTURE_PARENT = os.environ.get("RUNNER_TEMP", "/tmp/opencode")
 
 
 def manifest(flavor="play", debug=False):
-    package = "dev.minios.ocremote" + (".play" if flavor == "play" else "") + (".debug" if debug else "")
+    package = "com.dcon4.voxremote" + (".play" if flavor == "play" else "") + (".debug" if debug else "")
     return ET.fromstring(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android"
         package="{package}" android:versionCode="32" android:versionName="1.15.0">
         <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
@@ -58,11 +58,11 @@ class ManifestChecks(unittest.TestCase):
 
     def test_package_version_target_and_provider_mismatch(self):
         for selector, attribute, value in (
-            (".", "package", "dev.minios.ocremote"),
+            (".", "package", "com.dcon4.voxremote"),
             (".", verify.ANDROID + "versionCode", "31"),
             (".", verify.ANDROID + "versionName", "1.14.0"),
             ("uses-sdk", verify.ANDROID + "targetSdkVersion", "34"),
-            ("application/provider", verify.ANDROID + "authorities", "dev.minios.ocremote.fileprovider"),
+            ("application/provider", verify.ANDROID + "authorities", "com.dcon4.voxremote.fileprovider"),
             ("application/provider", verify.ANDROID + "exported", "true"),
             ("application/provider[2]", verify.ANDROID + "grantUriPermissions", "false"),
             ("application", verify.ANDROID + "debuggable", "true"),
@@ -241,9 +241,9 @@ class ReleaseMetadataChecks(unittest.TestCase):
             (root / "app").mkdir()
             (root / "app/build.gradle.kts").write_text('versionName = "1.15.0"\nversionCode = 32\n')
             source_feed = {"versionName": "1.15.0", "versionCode": 32,
-                           "releaseUrl": "https://github.com/crim50n/oc-remote/releases/tag/v1.15.0"}
+                           "releaseUrl": "https://github.com/dcon4/voxremote/releases/tag/v1.15.0"}
             (root / "update.json").write_text(json.dumps(source_feed))
-            env = {"GITHUB_REPOSITORY": "crim50n/oc-remote", "GITHUB_REF_TYPE": "tag",
+            env = {"GITHUB_REPOSITORY": "dcon4/voxremote", "GITHUB_REF_TYPE": "tag",
                    "GITHUB_REF_NAME": "v1.15.0", "GITHUB_EVENT_NAME": "push"}
             with patch.dict(os.environ, env, clear=True):
                 release.validate_metadata(root, publish=True)
@@ -254,7 +254,7 @@ class ReleaseMetadataChecks(unittest.TestCase):
                                              "GITHUB_EVENT_NAME": "workflow_dispatch"}):
                     with self.assertRaises(ValueError):
                         release.validate_metadata(root, publish=True)
-                source_feed["packageName"] = "dev.minios.ocremote.play"
+                source_feed["packageName"] = "com.dcon4.voxremote.play"
                 (root / "update.json").write_text(json.dumps(source_feed))
                 with self.assertRaisesRegex(ValueError, "full-only"):
                     release.validate_metadata(root, publish=True)
@@ -262,13 +262,13 @@ class ReleaseMetadataChecks(unittest.TestCase):
                 (root / "release-artifacts/oc-remote-play-1.15.0.apk").write_bytes(b"Play")
                 with self.assertRaisesRegex(ValueError, "Missing staged full APK"):
                     release.write_feed(root)
-                full = root / "release-artifacts/oc-remote-1.15.0.apk"
+                full = root / "release-artifacts/voxremote-1.15.0.apk"
                 full.write_bytes(b"Full")
                 release.write_feed(root)
                 feed = json.loads((root / "release-artifacts/update.json").read_text())
-                self.assertEqual("dev.minios.ocremote", feed["packageName"])
+                self.assertEqual("com.dcon4.voxremote", feed["packageName"])
                 self.assertEqual(verify.sha256(full), feed["sha256"])
-                self.assertTrue(feed["apkUrl"].endswith("/oc-remote-1.15.0.apk"))
+                self.assertTrue(feed["apkUrl"].endswith("/voxremote-1.15.0.apk"))
 
 
 if __name__ == "__main__":
