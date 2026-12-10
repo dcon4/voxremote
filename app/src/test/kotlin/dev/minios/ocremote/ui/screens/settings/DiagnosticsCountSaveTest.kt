@@ -35,7 +35,8 @@ class DiagnosticsCountSaveTest {
                     return transform(data.value).also { data.value = it }
                 }
             }
-            val vm = DiagnosticsViewModel(DiagnosticLogRepository(store, Json, ContextWrapper(null)))
+            val repository = DiagnosticLogRepository(store, Json, ContextWrapper(null))
+            val vm = DiagnosticsViewModel(repository, dev.minios.ocremote.debug.DebugLogShare(repository, ContextWrapper(null)))
             models.put("diagnostics", vm)
             runCurrent()
             var closed = 0
