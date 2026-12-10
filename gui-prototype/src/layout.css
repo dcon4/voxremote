@@ -1,0 +1,26 @@
+:root { color-scheme: light dark; font: 14px system-ui,sans-serif; --v2-text-text-base: CanvasText; --v2-text-text-faint: GrayText; --v2-icon-icon-base: CanvasText; --icon-base: CanvasText; --v2-background-bg-layer-04: GrayText; }
+/* The bundled, sandboxed WebView is a fixed-height viewport. Center short content
+   vertically without clipping taller plugins, which must remain scrollable. */
+html { min-height: 100%; }
+body {
+    margin: 0;
+    min-height: 100vh;
+    min-height: 100dvh;
+    box-sizing: border-box;
+    background: transparent;
+    color: CanvasText;
+    display: flex;
+    flex-direction: column;
+    /* Older Android System WebView versions do not parse the overflow-position keyword.
+       The auto-height flex container still grows to fit tall content. */
+    justify-content: center;
+    justify-content: safe center;
+}
+#root { width: 100%; min-width: 0; }
+
+header { padding: 10px; border-bottom: 1px solid GrayText; }
+.tab { padding: 12px; border-bottom: 1px solid GrayText; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit,minmax(140px,1fr)); gap: 18px; padding: 16px; overflow-wrap: anywhere; }
+.flex { display: flex; } .flex-col { flex-direction: column; } .items-center { align-items: center; } .justify-center { justify-content: center; }
+.gap-1 { gap: 4px; } .gap-2 { gap: 8px; } .whitespace-nowrap { white-space: nowrap; }
+.text-text-weak { color: GrayText; } button { cursor: pointer; color: inherit; } #status { padding: 8px; }

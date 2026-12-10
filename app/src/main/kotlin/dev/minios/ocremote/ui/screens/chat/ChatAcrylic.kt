@@ -5,41 +5,14 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.os.Build
 import android.view.ViewTreeObserver
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
-import androidx.compose.ui.unit.dp
-import androidx.compose.foundation.background
-import dev.minios.ocremote.ui.components.isAmoledTheme
 import androidx.core.view.WindowCompat
-import dev.chrisbanes.haze.HazeState
-import dev.chrisbanes.haze.HazeTint
-import dev.chrisbanes.haze.hazeChild
-
-@Composable
-internal fun chatAcrylicModifier(state: HazeState): Modifier {
-    val surface = MaterialTheme.colorScheme.surface
-    val edge = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.25f)
-    val background = if (isAmoledTheme()) Modifier.background(Color.Black) else Modifier.hazeChild(state) {
-        backgroundColor = surface
-        tints = listOf(HazeTint(surface.copy(alpha = 0.78f)))
-        blurRadius = 22.dp
-        noiseFactor = 0.08f
-        fallbackTint = HazeTint(surface.copy(alpha = 0.94f))
-    }
-    return background.drawWithContent {
-        drawContent()
-        drawLine(edge, Offset(0f, size.height), Offset(size.width, size.height), 1.dp.toPx())
-    }
-}
 
 private tailrec fun Context.hostActivity(): Activity? = when (this) {
     is Activity -> this

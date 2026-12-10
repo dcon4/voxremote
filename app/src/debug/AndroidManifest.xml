@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name="dev.minios.ocremote.testing.RussianFixtureActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name="dev.minios.ocremote.testing.BrowserReturnCallerActivity"
+            android:exported="false"
+            android:taskAffinity="${applicationId}.test.browser_return" />
+        <activity
+            android:name="dev.minios.ocremote.testing.OfflineChatTabFixtureActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+    </application>
+</manifest>

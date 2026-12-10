@@ -1,16 +1,16 @@
 package dev.minios.ocremote.ui.screens.server
 
 import com.composables.icons.lucide.*
-import dev.minios.ocremote.ui.components.backIcon
 
 import dev.minios.ocremote.logging.AppLogger as Log
 import android.widget.Toast
 import dev.minios.ocremote.BuildConfig
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Card
@@ -26,13 +27,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -48,9 +46,11 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -59,15 +59,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.hilt.navigation.compose.hiltViewModel
+import dev.minios.ocremote.ui.navigation.serverViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import dev.minios.ocremote.R
-import dev.minios.ocremote.ui.components.AppCardShape
-import dev.minios.ocremote.ui.components.AppDialog
+import dev.minios.ocremote.domain.model.ServerCredential
 import dev.minios.ocremote.ui.components.AppPrimaryButton
 import dev.minios.ocremote.ui.components.AppSecondaryButton
+import dev.minios.ocremote.ui.components.AppSettingsDialog
 import dev.minios.ocremote.ui.components.appAmoledBorder
+import dev.minios.ocremote.ui.components.forwardChevronIcon
+import dev.minios.ocremote.ui.components.getProviderIconRes
 import dev.minios.ocremote.ui.components.isAmoledTheme
 import dev.minios.ocremote.ui.components.ServerConnectionBanner
 
@@ -78,28 +80,94 @@ fun ServerProvidersScreen(
     isServerConnected: Boolean = true,
     isServerConnecting: Boolean = false,
     onConnectServer: () -> Unit = {},
-    viewModel: ServerSettingsViewModel = hiltViewModel()
+    viewModel: ServerSettingsViewModel = serverViewModel(ServerSettingsViewModel.Factory::create),
+    capabilitiesViewModel: ServerSettingsCapabilitiesViewModel =
+        serverViewModel(ServerSettingsCapabilitiesViewModel.Factory::create),
 ) {
+    val capabilities by capabilitiesViewModel.capabilities.collectAsState()
+    val additionalApiFeatures by capabilitiesViewModel.additionalApiFeatures.collectAsState()
+    val integrationsViewModel = if (capabilities.v2) serverViewModel(IntegrationSourcesViewModel.Factory::create) else null
     val uiState by viewModel.uiState.collectAsState()
+    val integrationAuth by viewModel.integrationAuth.state.collectAsState()
+    val integrations = integrationsViewModel?.controller?.state?.collectAsState()?.value
+    if (integrations?.visible == true) IntegrationSourcesDialog(integrations, integrationsViewModel.controller, isServerConnected,
+        discoveryOnly = true)
+    if (integrationAuth.visible) McpOAuthDialog(integrationAuth, viewModel.integrationAuth, isServerConnected)
     val isAmoled = isAmoledTheme()
     val uriHandler = LocalUriHandler.current
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val popularProviders = listOf("opencode", "anthropic", "github-copilot", "openai", "google", "openrouter", "vercel")
+    var query by remember { mutableStateOf("") }
     val connected = uiState.providers.filter { it.connected && (it.providerId != "opencode" || it.hasPaidModels) }
     val connectedIds = connected.map { it.providerId }.toSet()
     val available = uiState.providers
+        .filter { !uiState.usesIntegrationCatalog }
         .filter { it.providerId !in connectedIds }
         .sortedWith(
             compareBy<ProviderToggle> { popularProviders.indexOf(it.providerId).takeIf { idx -> idx >= 0 } ?: Int.MAX_VALUE }
                 .thenBy { it.providerName.lowercase() }
         )
+    val matchingConnected = connected.filter { providerMatches(query, it.providerName, it.providerId) }
+    val matchingAvailable = available.filter { providerMatches(query, it.providerName, it.providerId) }
+    val accountsEnabled = providerAccountsEnabled(uiState, isServerConnected)
+    val renderedAccountScope = uiState.accountScope
+    var editingAccount by remember { mutableStateOf<Pair<ServerCredential, ProviderAccountScope>?>(null) }
+    var removingAccount by remember { mutableStateOf<Pair<ServerCredential, ProviderAccountScope>?>(null) }
+    var accountLabel by remember { mutableStateOf("") }
+    var accountBrowserScope by remember { mutableStateOf<ProviderAccountScope?>(null) }
     var connectProvider by remember { mutableStateOf<ProviderToggle?>(null) }
     var apiKeyProvider by remember { mutableStateOf<ProviderToggle?>(null) }
     var apiKey by remember { mutableStateOf("") }
     var oauthCode by remember { mutableStateOf("") }
     var oauthBrowserOpened by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.accountScope) {
+        val scope = uiState.accountScope ?: return@LaunchedEffect
+        if (editingAccount?.second != scope) { editingAccount = null; accountLabel = "" }
+        if (removingAccount?.second != scope) removingAccount = null
+    }
+    editingAccount?.let { (account, scope) ->
+        val canSave = accountsEnabled && scope == uiState.accountScope && accountLabel.isNotBlank()
+        val save = { if (canSave) viewModel.renameProviderAccount(account, scope, accountLabel) {
+            editingAccount = null; accountLabel = ""
+        } }
+        val cancel = { if (!uiState.isSaving) editingAccount = null }
+        AppSettingsDialog(
+            title = stringResource(R.string.session_rename_button),
+            onDismissRequest = cancel,
+            actions = {
+                AppSecondaryButton(onClick = cancel, enabled = !uiState.isSaving) { Text(stringResource(R.string.cancel)) }
+                AppPrimaryButton(onClick = save, enabled = canSave) { Text(stringResource(R.string.server_save)) }
+            },
+        ) {
+            dev.minios.ocremote.ui.components.HardwareSubmitTextField(
+                value = accountLabel, onValueChange = { accountLabel = it }, modifier = Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.credentials_label)) }, enabled = !uiState.isSaving,
+                submitEnabled = canSave, onSubmit = save,
+            )
+            if (uiState.error != null) Text(stringResource(R.string.credentials_error), color = MaterialTheme.colorScheme.error)
+        }
+    }
+    removingAccount?.let { (account, scope) ->
+        val cancel = { if (!uiState.isSaving) removingAccount = null }
+        AppSettingsDialog(
+            title = stringResource(R.string.provider_accounts_saved_account),
+            onDismissRequest = cancel,
+            actions = {
+                AppSecondaryButton(onClick = cancel, enabled = !uiState.isSaving) { Text(stringResource(R.string.cancel)) }
+                AppPrimaryButton(
+                    onClick = { viewModel.removeProviderAccount(account, scope) { removingAccount = null } },
+                    enabled = accountsEnabled && scope == uiState.accountScope,
+                    destructive = true,
+                ) { Text(stringResource(R.string.delete)) }
+            },
+        ) {
+            Text(stringResource(R.string.credentials_remove_confirm, account.label.ifBlank { account.id }))
+            if (uiState.error != null) Text(stringResource(R.string.credentials_error), color = MaterialTheme.colorScheme.error)
+        }
+    }
 
     // Close method picker only after OAuth flow actually starts.
     LaunchedEffect(uiState.pendingOauth?.providerId, connectProvider?.providerId) {
@@ -111,14 +179,7 @@ fun ServerProvidersScreen(
 
     LaunchedEffect(uiState.pendingOauth?.providerId) {
         oauthBrowserOpened = false
-    }
-
-    // Auto-close OAuth dialog when provider becomes connected (e.g. after browser auto callback)
-    LaunchedEffect(connectedIds, uiState.pendingOauth?.providerId) {
-        val pendingId = uiState.pendingOauth?.providerId
-        if (pendingId != null && pendingId in connectedIds) {
-            viewModel.cancelProviderOauth()
-        }
+        if (uiState.pendingOauth == null) oauthCode = ""
     }
 
     // If headless method is unavailable and we fell back to browser OAuth,
@@ -126,17 +187,20 @@ fun ServerProvidersScreen(
     LaunchedEffect(uiState.pendingOauth?.providerId, uiState.pendingOauth?.fallbackFromHeadless, oauthBrowserOpened) {
         val pending = uiState.pendingOauth ?: return@LaunchedEffect
         if (pending.fallbackFromHeadless && !oauthBrowserOpened && pending.authorization.url.isNotBlank()) {
-            oauthBrowserOpened = true
-            uriHandler.openUri(pending.authorization.url)
+            oauthBrowserOpened = runCatching { uriHandler.openUri(pending.authorization.url) }.isSuccess
+            if (!oauthBrowserOpened) Toast.makeText(context, R.string.websearch_open_error, Toast.LENGTH_LONG).show()
         }
     }
 
     // When the user returns from the browser, always reload providers.
-    // If auth already completed on the server, connectedIds effect closes the dialog.
-    // If not, the dialog stays open and the user can continue manually.
+    // Manual-code flows remain open until the callback is acknowledged.
     DisposableEffect(lifecycleOwner, uiState.pendingOauth?.providerId) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
+                accountBrowserScope?.let {
+                    accountBrowserScope = null
+                    viewModel.refreshProviderAccounts(it)
+                }
                 val pending = uiState.pendingOauth
                 if (BuildConfig.DEBUG) Log.d("ProvidersScreen", "ON_RESUME: browserOpened=$oauthBrowserOpened, pending=${pending?.providerId}, isSaving=${uiState.isSaving}")
                 if (oauthBrowserOpened && pending != null && !uiState.isSaving) {
@@ -156,93 +220,77 @@ fun ServerProvidersScreen(
         val methods = uiState.authMethods[provider.providerId].orEmpty().ifEmpty {
             listOf(dev.minios.ocremote.data.api.ProviderAuthMethod(type = "api", label = stringResource(R.string.server_settings_auth_method_api)))
         }
-        AppDialog(onDismissRequest = {
+        val cancel = {
             connectProvider = null
-            viewModel.clearError()
-        }, modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.server_settings_connect_provider, provider.providerName),
-                        style = MaterialTheme.typography.titleLarge,
-                    )
-
-                    methods.forEachIndexed { idx, method ->
-                        AppPrimaryButton(
-                            onClick = {
-                                if (method.type == "api") {
-                                    connectProvider = null
-                                    apiKeyProvider = provider
-                                } else {
-                                    viewModel.startProviderOauth(provider.providerId, idx)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = isServerConnected && !uiState.isSaving,
-                        ) {
-                            Text(method.label)
-                        }
-                    }
-
-                    if (uiState.oauthProxyHint) {
-                        Text(
-                            text = stringResource(R.string.server_settings_oauth_proxy_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        AppSecondaryButton(onClick = {
+            viewModel.cancelProviderAuth()
+        }
+        AppSettingsDialog(
+            title = stringResource(R.string.server_settings_connect_provider, provider.providerName),
+            onDismissRequest = cancel,
+            actions = { AppSecondaryButton(onClick = cancel) { Text(stringResource(R.string.cancel)) } },
+        ) {
+            methods.forEachIndexed { idx, method ->
+                AppPrimaryButton(
+                    onClick = {
+                        if (method.type == "api") {
                             connectProvider = null
-                            viewModel.clearError()
-                        }) { Text(stringResource(R.string.cancel)) }
-                    }
+                            apiKeyProvider = provider
+                        } else {
+                            viewModel.startProviderOauth(provider.providerId, idx)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = isServerConnected && !uiState.isSaving,
+                ) {
+                    Text(method.label)
                 }
+            }
+            if (uiState.oauthProxyHint) ServerSettingNote(stringResource(R.string.server_settings_oauth_proxy_hint))
+            if (!uiState.error.isNullOrBlank()) ServerSettingNote(uiState.error!!, color = MaterialTheme.colorScheme.error)
         }
     }
 
     apiKeyProvider?.let { provider ->
-        AppDialog(onDismissRequest = {
+        val canSubmit = isServerConnected && apiKey.isNotBlank() && !uiState.isSaving
+        val submit = {
+            if (canSubmit) viewModel.connectProviderApi(provider.providerId, apiKey) {
+                if (apiKeyProvider === provider) {
+                    apiKeyProvider = null
+                    apiKey = ""
+                }
+            }
+        }
+        val cancel = {
             apiKeyProvider = null
             apiKey = ""
-        }, modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(stringResource(R.string.server_settings_api_key_title, provider.providerName), style = MaterialTheme.typography.headlineSmall)
-                    OutlinedTextField(
-                        value = apiKey,
-                        onValueChange = { apiKey = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text(stringResource(R.string.server_settings_api_key_placeholder)) },
-                        singleLine = true,
-                        colors = if (isAmoled) {
-                            androidx.compose.material3.OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = Color.Black,
-                                unfocusedContainerColor = Color.Black,
-                                disabledContainerColor = Color.Black,
-                            )
-                        } else androidx.compose.material3.OutlinedTextFieldDefaults.colors()
+            viewModel.cancelProviderAuth()
+        }
+        AppSettingsDialog(
+            title = stringResource(R.string.server_settings_api_key_title, provider.providerName),
+            onDismissRequest = cancel,
+            actions = {
+                AppSecondaryButton(onClick = cancel) { Text(stringResource(R.string.cancel)) }
+                AppPrimaryButton(onClick = submit, enabled = canSubmit) { Text(stringResource(R.string.connect)) }
+            },
+        ) {
+            dev.minios.ocremote.ui.components.HardwareSubmitTextField(
+                value = apiKey,
+                onValueChange = { apiKey = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text(stringResource(R.string.server_settings_api_key_placeholder)) },
+                submitEnabled = canSubmit,
+                onSubmit = submit,
+                visualTransformation = PasswordVisualTransformation(),
+                enabled = !uiState.isSaving,
+                colors = if (isAmoled) {
+                    androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Color.Black,
+                        unfocusedContainerColor = Color.Black,
+                        disabledContainerColor = Color.Black,
                     )
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        AppSecondaryButton(onClick = {
-                            apiKeyProvider = null
-                            apiKey = ""
-                        }) { Text(stringResource(R.string.cancel)) }
-                        AppPrimaryButton(
-                            onClick = {
-                                viewModel.connectProviderApi(provider.providerId, apiKey)
-                                apiKeyProvider = null
-                                apiKey = ""
-                            },
-                            enabled = isServerConnected && apiKey.isNotBlank() && !uiState.isSaving
-                        ) { Text(stringResource(R.string.connect)) }
-                    }
-                }
+                } else androidx.compose.material3.OutlinedTextFieldDefaults.colors()
+            )
+            if (!uiState.error.isNullOrBlank()) ServerSettingNote(uiState.error!!, color = MaterialTheme.colorScheme.error)
         }
     }
 
@@ -250,18 +298,24 @@ fun ServerProvidersScreen(
         val deviceCode = remember(pending.authorization.instructions) {
             extractOAuthDeviceCode(pending.authorization.instructions)
         }
-        AppDialog(onDismissRequest = {
+        val cancel = {
             oauthCode = ""
             viewModel.cancelProviderOauth()
-        }, modifier = Modifier.fillMaxWidth()) {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = stringResource(R.string.server_settings_oauth_title, pending.providerName),
-                        style = MaterialTheme.typography.titleLarge,
-                    )
+        }
+        AppSettingsDialog(
+            title = stringResource(R.string.server_settings_oauth_title, pending.providerName),
+            onDismissRequest = cancel,
+            actions = {
+                AppSecondaryButton(onClick = cancel) { Text(stringResource(R.string.cancel)) }
+                if (pending.authorization.method == "code") {
+                    AppPrimaryButton(
+                        onClick = { viewModel.completeProviderOauth(oauthCode) },
+                        enabled = isServerConnected && oauthCode.isNotBlank() && !uiState.isSaving,
+                    ) { Text(stringResource(R.string.server_settings_oauth_complete)) }
+                }
+            },
+        ) {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (deviceCode != null) {
                         // Show localized hint + prominent code chip
                         Text(
@@ -343,21 +397,26 @@ fun ServerProvidersScreen(
                     if (pending.authorization.url.isNotBlank()) {
                         AppPrimaryButton(
                             onClick = {
-                                oauthBrowserOpened = true
-                                uriHandler.openUri(pending.authorization.url)
+                                oauthBrowserOpened = runCatching { uriHandler.openUri(pending.authorization.url) }.isSuccess
+                                if (!oauthBrowserOpened) Toast.makeText(context, R.string.websearch_open_error, Toast.LENGTH_LONG).show()
                             },
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(stringResource(R.string.server_settings_oauth_open_browser))
                         }
+                        TextButton(onClick = { clipboard.setText(AnnotatedString(pending.authorization.url)) }) {
+                            Text(stringResource(R.string.chat_copy))
+                        }
                     }
                     if (pending.authorization.method == "code") {
-                        OutlinedTextField(
+                        dev.minios.ocremote.ui.components.HardwareSubmitTextField(
                             value = oauthCode,
                             onValueChange = { oauthCode = it },
                             modifier = Modifier.fillMaxWidth(),
                             placeholder = { Text(stringResource(R.string.server_settings_oauth_code_placeholder)) },
-                            singleLine = true,
+                            enabled = !uiState.isSaving,
+                            submitEnabled = isServerConnected && oauthCode.isNotBlank() && !uiState.isSaving,
+                            onSubmit = { viewModel.completeProviderOauth(oauthCode) },
                             colors = if (isAmoled) {
                                 androidx.compose.material3.OutlinedTextFieldDefaults.colors(
                                     focusedContainerColor = Color.Black,
@@ -381,64 +440,75 @@ fun ServerProvidersScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        AppSecondaryButton(onClick = {
-                            oauthCode = ""
-                            viewModel.cancelProviderOauth()
-                        }) { Text(stringResource(R.string.cancel)) }
-                        if (pending.authorization.method == "code") {
-                            AppPrimaryButton(
-                                onClick = {
-                                    viewModel.completeProviderOauth(oauthCode)
-                                    oauthCode = ""
-                                },
-                                enabled = isServerConnected && oauthCode.isNotBlank() && !uiState.isSaving
-                            ) { Text(stringResource(R.string.server_settings_oauth_complete)) }
-                        }
-                    }
                 }
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.surface,
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.server_settings_providers)) },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(backIcon(), contentDescription = stringResource(R.string.back))
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
-            )
-        }
-    ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-        if (!isServerConnected) {
-            ServerConnectionBanner(connecting = isServerConnecting, onConnect = onConnectServer)
-        }
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+    ServerProvidersList(
+        onNavigateBack = onNavigateBack,
+        isServerConnected = isServerConnected,
+        isServerConnecting = isServerConnecting,
+        onConnectServer = onConnectServer,
+        onRefresh = viewModel::refreshProviderSettings,
+        refreshEnabled = isServerConnected && !uiState.isLoading && !uiState.isSaving,
+        query = query,
+        onQueryChange = { query = it },
+    ) {
             val providerDialogVisible = connectProvider != null || apiKeyProvider != null || uiState.pendingOauth != null
-            if (!providerDialogVisible && !uiState.error.isNullOrBlank()) {
+            if (uiState.isLoading) {
+                item {
+                    dev.minios.ocremote.ui.components.LoadingLine(modifier = Modifier.fillMaxWidth())
+                    Text(stringResource(R.string.loading), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (!providerDialogVisible && (!uiState.error.isNullOrBlank() || uiState.providerPostAuthError)) {
                 item {
                     Text(
-                        text = uiState.error!!,
+                        text = when {
+                            uiState.providerPostAuthError -> stringResource(R.string.extensions_error)
+                            uiState.usesIntegrationCatalog && !uiState.providerCatalogFresh -> stringResource(R.string.server_settings_load_error)
+                            uiState.usesIntegrationCatalog -> stringResource(R.string.extensions_error)
+                            else -> uiState.error.orEmpty()
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
+                    TextButton(onClick = viewModel::refreshProviderSettings, enabled = isServerConnected && !uiState.isLoading) {
+                        Text(stringResource(R.string.retry))
+                    }
                 }
             }
 
-            if (connected.isNotEmpty()) {
+            if (uiState.usesIntegrationCatalog) {
+                providerAccountItems(
+                    state = uiState,
+                    query = query,
+                    isServerConnected = isServerConnected,
+                    onAdd = { integrationId -> renderedAccountScope?.let { viewModel.addProviderAccount(integrationId, it) } },
+                    onActivate = { account -> renderedAccountScope?.let { viewModel.activateProviderAccount(account, it) } },
+                    onRename = { account -> renderedAccountScope?.let {
+                        viewModel.clearError(); editingAccount = account to it; accountLabel = account.label
+                    } },
+                    onRemove = { account -> renderedAccountScope?.let {
+                        viewModel.clearError(); removingAccount = account to it
+                    } },
+                    onOpenStatus = { url ->
+                        if (renderedAccountScope != null && viewModel.isProviderAccountScopeCurrent(renderedAccountScope)) {
+                            val safe = runCatching { java.net.URI(url) }.getOrNull()?.let {
+                                it.scheme in setOf("https", "http") && !it.host.isNullOrBlank() && it.rawUserInfo == null
+                            } == true
+                            if (!safe || runCatching { uriHandler.openUri(url) }.isFailure) {
+                                clipboard.setText(AnnotatedString(url))
+                                Toast.makeText(context, R.string.websearch_open_error, Toast.LENGTH_LONG).show()
+                            } else accountBrowserScope = renderedAccountScope
+                        }
+                    },
+                    onAdvancedSources = integrationsViewModel?.takeIf { additionalApiFeatures }?.let { vm ->
+                        { vm.controller.open() }
+                    },
+                )
+            }
+            if (!uiState.usesIntegrationCatalog && matchingConnected.isNotEmpty()) {
                 item {
                     Text(
                         text = stringResource(R.string.server_settings_providers_connected),
@@ -446,10 +516,12 @@ fun ServerProvidersScreen(
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                     )
                 }
-                items(connected, key = { it.providerId }) { provider ->
+                items(matchingConnected, key = { it.providerId }) { provider ->
                     ProviderRow(
-                        provider = provider,
-                        onConnect = { viewModel.clearError(); connectProvider = provider },
+                        name = provider.providerName,
+                        id = provider.providerId,
+                        source = provider.source,
+                        onConnect = { viewModel.clearError(); viewModel.openProviderConnection(provider.providerId) { connectProvider = provider } },
                         onDisconnect = { viewModel.disconnectProvider(provider.providerId) },
                         showConnect = false,
                         canDisconnect = provider.source != "env",
@@ -461,7 +533,7 @@ fun ServerProvidersScreen(
                 }
             }
 
-            if (available.isNotEmpty()) {
+            if (!uiState.usesIntegrationCatalog && matchingAvailable.isNotEmpty()) {
                 item {
                     Spacer(modifier = Modifier.padding(top = 4.dp))
                     Text(
@@ -470,10 +542,12 @@ fun ServerProvidersScreen(
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                     )
                 }
-                items(available, key = { it.providerId }) { provider ->
+                items(matchingAvailable, key = { it.providerId }) { provider ->
                     ProviderRow(
-                        provider = provider,
-                        onConnect = { viewModel.clearError(); connectProvider = provider },
+                        name = provider.providerName,
+                        id = provider.providerId,
+                        source = provider.source,
+                        onConnect = { viewModel.clearError(); viewModel.openProviderConnection(provider.providerId) { connectProvider = provider } },
                         onDisconnect = { viewModel.disconnectProvider(provider.providerId) },
                         showConnect = true,
                         canDisconnect = false,
@@ -484,7 +558,127 @@ fun ServerProvidersScreen(
                     )
                 }
             }
+            if (!uiState.usesIntegrationCatalog && query.isNotBlank() && matchingConnected.isEmpty() && matchingAvailable.isEmpty() &&
+                !uiState.isLoading && uiState.error == null && uiState.hasLoadedProviders) {
+                item { Text(stringResource(R.string.websearch_results_empty)) }
+            }
+            if (query.isBlank() && !uiState.usesIntegrationCatalog && connected.isEmpty() && available.isEmpty() &&
+                !uiState.isLoading && uiState.error == null && uiState.hasLoadedProviders) {
+                item { Text(stringResource(R.string.extensions_empty)) }
+            }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ServerProvidersList(
+    onNavigateBack: () -> Unit,
+    isServerConnected: Boolean,
+    isServerConnecting: Boolean,
+    onConnectServer: () -> Unit,
+    onRefresh: () -> Unit,
+    refreshEnabled: Boolean,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    items: LazyListScope.() -> Unit,
+) {
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.surface,
+        topBar = {
+            ServerSettingsTopBar(stringResource(R.string.server_settings_providers), onNavigateBack) {
+                IconButton(onClick = onRefresh, enabled = refreshEnabled) {
+                    Icon(Lucide.RefreshCw, contentDescription = stringResource(R.string.usage_refresh))
+                }
+            }
+        },
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (!isServerConnected) {
+                ServerConnectionBanner(connecting = isServerConnecting, onConnect = onConnectServer)
+            }
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                item { ServerSettingSearch(query, onQueryChange) }
+                items()
+            }
         }
+    }
+}
+
+private fun providerAccountsEnabled(state: ServerSettingsUiState, connected: Boolean): Boolean =
+    connected && !state.isSaving && !state.isLoading && state.accountScope != null
+
+internal fun LazyListScope.providerAccountItems(
+    state: ServerSettingsUiState,
+    query: String,
+    isServerConnected: Boolean,
+    onAdd: (String) -> Unit,
+    onActivate: (ServerCredential) -> Unit,
+    onRename: (ServerCredential) -> Unit,
+    onRemove: (ServerCredential) -> Unit,
+    onOpenStatus: (String) -> Unit,
+    onAdvancedSources: (() -> Unit)?,
+) {
+    val matchingAccountGroups = state.accountGroups.filter { group ->
+        providerMatches(query, group.name, group.integrationId) ||
+            group.accounts.any { providerMatches(query, it.label, it.id) } ||
+            group.providers.any { providerMatches(query, it.providerName, it.providerId) }
+    }
+    val unboundProviderRoutes = state.providers.filter { it.integrationId.isNullOrBlank() }
+    val matchingUnboundProviderRoutes = unboundProviderRoutes.filter {
+        providerMatches(query, it.providerName, it.providerId) || it.source.orEmpty().contains(query, ignoreCase = true)
+    }
+    if (state.accountMutationAcknowledged) item {
+        Text(stringResource(R.string.provider_accounts_changed), style = MaterialTheme.typography.bodySmall)
+    }
+    items(matchingAccountGroups, key = { "accounts:${it.integrationId}" }) { group ->
+        ProviderAccountCard(
+            group = group, enabled = providerAccountsEnabled(state, isServerConnected), isAmoled = isAmoledTheme(),
+            onAdd = { onAdd(group.integrationId) }, onActivate = onActivate, onRename = onRename,
+            onRemove = onRemove, onOpenStatus = onOpenStatus,
+        )
+    }
+    items(matchingUnboundProviderRoutes, key = { "provider-route:${it.providerId}" }) {
+        ProviderRouteCard(it, isAmoledTheme())
+    }
+    if (query.isNotBlank() && matchingAccountGroups.isEmpty() && matchingUnboundProviderRoutes.isEmpty() &&
+        !state.isLoading && state.error == null) {
+        item { Text(stringResource(R.string.websearch_results_empty)) }
+    }
+    if (query.isBlank() && state.accountGroups.isEmpty() && unboundProviderRoutes.isEmpty() &&
+        !state.isLoading && state.error == null && state.hasLoadedProviders) {
+        item { Text(stringResource(R.string.integration_sources_empty)) }
+    }
+    if (onAdvancedSources != null) item {
+        Card(
+            onClick = onAdvancedSources,
+            enabled = isServerConnected && !state.isSaving,
+            modifier = Modifier.fillMaxWidth(),
+            shape = MaterialTheme.shapes.extraLarge,
+            colors = CardDefaults.cardColors(
+                containerColor = if (isAmoledTheme()) Color.Black else MaterialTheme.colorScheme.surfaceContainerLow,
+            ),
+            border = appAmoledBorder(0.65f),
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Lucide.Puzzle, null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(stringResource(R.string.integration_sources_title), style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        stringResource(R.string.integration_sources_description),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Icon(forwardChevronIcon(), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
@@ -496,7 +690,9 @@ private fun extractOAuthDeviceCode(instructions: String): String? {
 
 @Composable
 private fun ProviderRow(
-    provider: ProviderToggle,
+    name: String,
+    id: String,
+    source: String?,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     showConnect: Boolean,
@@ -507,30 +703,32 @@ private fun ProviderRow(
     showSource: Boolean
 ) {
     Card(
-        shape = AppCardShape,
+        shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(
-            containerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surfaceContainer
+            containerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surfaceContainerLow
         ),
         border = appAmoledBorder(0.65f),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
+            Icon(painterResource(getProviderIconRes(id)), null, Modifier.size(22.dp), tint = MaterialTheme.colorScheme.primary)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = provider.providerName,
-                    style = MaterialTheme.typography.titleSmall
+                    text = name,
+                    style = MaterialTheme.typography.titleMedium
                 )
                 Text(
-                    text = provider.providerId,
+                    text = id,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 if (showSource) {
-                    provider.source?.let { src ->
+                    source?.let { src ->
                         Text(
                             text = when (src) {
                                 "env" -> stringResource(R.string.server_settings_provider_source_env)
@@ -540,7 +738,7 @@ private fun ProviderRow(
                                 else -> stringResource(R.string.server_settings_provider_source_other)
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }

@@ -9,6 +9,9 @@ import dev.minios.ocremote.R
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import dagger.assisted.Assisted
+import dagger.assisted.AssistedFactory
+import dagger.assisted.AssistedInject
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.minios.ocremote.data.api.AgentInfo
 import dev.minios.ocremote.data.api.CommandInfo
@@ -20,22 +23,33 @@ import dev.minios.ocremote.data.api.ProviderInfo
 import dev.minios.ocremote.data.api.ServerConnection
 import dev.minios.ocremote.data.api.ServerProtocol
 import dev.minios.ocremote.data.api.ServerProtocolRegistry
+import dev.minios.ocremote.data.api.isObsoleteSessionSharingCommand
+import dev.minios.ocremote.data.api.isObsoleteSessionSharingPrompt
 import dev.minios.ocremote.data.api.V2InboxItem
+import dev.minios.ocremote.data.repository.ChatViewSnapshot
 import dev.minios.ocremote.data.repository.V2InboxInfo
 import dev.minios.ocremote.data.repository.V2InboxState
 import dev.minios.ocremote.data.repository.DraftRepository
 import dev.minios.ocremote.data.repository.Draft
+import dev.minios.ocremote.data.repository.DraftImageDetails
 import dev.minios.ocremote.data.repository.EventReducer
 import dev.minios.ocremote.data.repository.PendingPromptRecord
 import dev.minios.ocremote.data.repository.PromptDeliveryInfo
 import dev.minios.ocremote.data.repository.PromptDeliveryState
 import dev.minios.ocremote.data.repository.PendingPromptRepository
+import dev.minios.ocremote.data.repository.PermissionReplyGate
 import dev.minios.ocremote.data.repository.SettingsRepository
+import dev.minios.ocremote.data.repository.observeAdditionalApiFeatures
+import dev.minios.ocremote.data.repository.AdditionalApiFeature
+import dev.minios.ocremote.data.repository.additionalApiFeatureAllowed
 import dev.minios.ocremote.data.repository.ServerConnectionStateRepository
-import dev.minios.ocremote.domain.model.*
 import dev.minios.ocremote.voice.VoiceController
+import dev.minios.ocremote.domain.model.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -48,10 +62,12 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
-import javax.inject.Inject
 
 private const val TAG = "ChatViewModel"
 
@@ -82,7 +98,6 @@ internal fun descendantSessionIds(sessions: List<Session>, rootSessionId: String
 }
 
 data class ChatUiState(
-    val serverSupportsSharing: Boolean = true,
     val sessionTitle: String = "",
     val sessionLoaded: Boolean = false,
     val parentSessionId: String? = null,
@@ -91,7 +106,9 @@ data class ChatUiState(
     val revert: Session.Revert? = null,
     val sessionStatus: SessionStatus = SessionStatus.Idle,
     val pendingInteractions: List<PendingInteraction> = emptyList(),
-    val isLoading: Boolean = true,
+    val subagentActivities: Map<String, SubagentActivity> = emptyMap(),
+    val activeBackgroundSubagents: List<SubagentJob> = emptyList(),
+    val isLoading: Boolean = false,
     val error: String? = null,
     val isSending: Boolean = false,
     val providers: List<ProviderInfo> = emptyList(),
@@ -104,21 +121,22 @@ data class ChatUiState(
     val totalOutputTokens: Int = 0,
     val agents: List<AgentInfo> = emptyList(),
     val selectedAgent: String = "build",
-    val variantNames: List<String> = emptyList(),
     val selectedVariant: String? = null,
     val commands: List<CommandInfo> = emptyList(),
     /** True when there are older messages on the server that haven't been loaded yet. */
     val hasOlderMessages: Boolean = false,
     /** True while a "load older" request is in flight. */
     val isLoadingOlder: Boolean = false,
-    /** Share URL if session is shared, null otherwise. */
-    val shareUrl: String? = null,
     /** Context window size of the current model (0 if unknown). */
     val contextWindow: Int = 0,
     /** Total tokens from the last assistant message with output > 0 (current context usage). */
     val lastContextTokens: Int = 0,
     val contextUsage: ContextUsageDetails = ContextUsageDetails(),
-)
+) {
+    // The badge and its live dialog share one scoped snapshot, including nested jobs
+    // whose invocation/tool card has never appeared in the loaded transcript.
+    val activeBackgroundSubagentCount: Int get() = activeBackgroundSubagents.size
+}
 
 data class ContextUsageDetails(
     val input: Int = 0,
@@ -160,11 +178,6 @@ internal fun missingPendingPromptIds(
         .mapTo(mutableSetOf(), PendingPromptRecord::messageId)
 }
 
-data class RevertedDraftPayload(
-    val text: String,
-    val attachmentUris: List<String> = emptyList(),
-)
-
 /**
  * A flattened chat message for the UI.
  * Combines Message info with its parts.
@@ -173,6 +186,7 @@ data class ChatMessage(
     val message: Message,
     val parts: List<Part>,
     val delivery: MessageDelivery? = null,
+    val pendingInboxDelivery: PendingInboxDelivery? = null,
 ) {
     val isUser: Boolean get() = message is Message.User
     val isAssistant: Boolean get() = message is Message.Assistant
@@ -233,15 +247,22 @@ private fun PendingPromptRecord.toLocalParts(): List<Part> =
                 mime = part.mime ?: "application/octet-stream",
                 filename = part.filename ?: part.path,
                 url = part.url,
+                source = part.source,
             )
             else -> null
         }
     }
 
-@HiltViewModel
-class ChatViewModel @Inject constructor(
+private data class ChatSessionContext(val directory: String, val workspaceId: String?)
+private data class ChatContextReadiness(val context: ChatSessionContext?, val directory: String? = null, val ready: Boolean? = null)
+private data class LegacyTerminalScope(val context: ChatSessionContext, val target: UnifiedTerminalController.TerminalTarget)
+
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@HiltViewModel(assistedFactory = ChatViewModel.Factory::class)
+class ChatViewModel @AssistedInject constructor(
+    @dagger.hilt.android.qualifiers.ApplicationContext private val appContext: android.content.Context,
     private val savedStateHandle: SavedStateHandle,
-    private val eventReducer: EventReducer,
+    eventStores: dev.minios.ocremote.data.repository.ServerEventStore,
     private val api: OpenCodeApi,
     private val draftRepository: DraftRepository,
     private val settingsRepository: SettingsRepository,
@@ -249,12 +270,46 @@ class ChatViewModel @Inject constructor(
     private val connectionStateRepository: ServerConnectionStateRepository,
     private val voiceController: VoiceController,
     private val sessionWorkspace: dev.minios.ocremote.data.repository.SessionWorkspaceRepository,
+    private val json: kotlinx.serialization.json.Json,
+    private val globalTransfers: dev.minios.ocremote.data.repository.GlobalFileTransferManager,
+    @Assisted private val server: ServerConfig,
 ) : ViewModel() {
+    @AssistedFactory
+    interface Factory {
+        fun create(server: ServerConfig): ChatViewModel
+    }
+
+    private val transferOwnerId = savedStateHandle.get<String>("transferOwnerId")
+        ?: java.util.UUID.randomUUID().toString().also { savedStateHandle["transferOwnerId"] = it }
+    val fileTransfers = dev.minios.ocremote.data.repository.GlobalDocumentTransferController(
+        viewModelScope, globalTransfers, transferOwnerId)
+
+    fun saveImage(uri: android.net.Uri, bytes: ByteArray, name: String, mime: String) {
+        if (globalTransfers.saveImage(transferOwnerId, uri, bytes, name, mime) == null) {
+            _error.value = appContext.getString(R.string.global_transfers_not_started)
+        }
+    }
+
+    suspend fun loadMediaImage(uri: String): String? = try {
+        api.mediaImage(conn, uri, allowNetwork = isServerConnected())
+    } catch (e: CancellationException) { throw e }
+    catch (e: Exception) { Log.e(TAG, "Media preview unavailable", e); null }
+
+    fun saveMediaFile(destination: android.net.Uri, file: Part.File) {
+        val uri = file.url ?: return
+        val remote = globalTransfers.captureScope(serverId, conn) ?: return
+        if (globalTransfers.saveMedia(transferOwnerId, remote, destination, uri, file.filename ?: "attachment", file.mime) == null) {
+            _error.value = appContext.getString(R.string.global_transfers_not_started)
+        }
+    }
 
     @Volatile
     private var sessionPromptable = false
 
-    private val serverUrl: String = savedStateHandle.get<String>("serverUrl").orEmpty()
+    val serverName: String = server.displayName
+    val serverId: String = server.id
+    private val eventReducer = eventStores.forServer(serverId)
+    val sessionId: String = savedStateHandle.get<String>("sessionId").orEmpty()
 
     /**
      * Notification "Listen" request parked by NavGraph on this entry's
@@ -274,14 +329,13 @@ class ChatViewModel @Inject constructor(
                 "handleId=${System.identityHashCode(savedStateHandle)}",
         )
     }
-    private val username: String = savedStateHandle.get<String>("username").orEmpty()
-    private val password: String = savedStateHandle.get<String>("password").orEmpty()
-    val serverName: String = savedStateHandle.get<String>("serverName").orEmpty()
-    val serverId: String = savedStateHandle.get<String>("serverId").orEmpty()
-    val sessionId: String = savedStateHandle.get<String>("sessionId").orEmpty()
     val workspaceKey: String get() = "$serverId:$sessionId"
-    val restoredView = sessionWorkspace.snapshot(workspaceKey)
-    fun saveView(snapshot: dev.minios.ocremote.data.repository.ChatViewSnapshot) {
+    var restoredView: ChatViewSnapshot? = sessionWorkspace.snapshot(workspaceKey)
+        private set
+
+    fun saveView(snapshot: ChatViewSnapshot) {
+        // Keep this entry's own position if another entry opens the same session.
+        restoredView = snapshot
         sessionWorkspace.saveSnapshot(workspaceKey, snapshot)
         saveDraft()
     }
@@ -294,51 +348,298 @@ class ChatViewModel @Inject constructor(
     val readingHideStatus = settingsRepository.readingHideStatus.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
     val readingHideNavigation = settingsRepository.readingHideNavigation.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
-    private val conn = ServerConnection.from(serverUrl, username, password.ifEmpty { null })
+    private val conn = ServerConnection.from(server.url, server.username, server.password)
+    val additionalApiFeatures = settingsRepository.observeAdditionalApiFeatures(viewModelScope)
+    val hasKnownProtocol: Boolean get() = ServerProtocolRegistry.knownProtocol(conn) != null
+    private fun allowsAdditional(feature: AdditionalApiFeature) =
+        additionalApiFeatureAllowed(additionalApiFeatures.value, ServerProtocolRegistry.knownProtocol(conn), feature)
+    private val scopedConnectedIds = connectionStateRepository.connectedServerIdsFor(conn)
+    private fun currentSessionContext(): ChatSessionContext? = eventReducer.subagentEvidence.value[serverId]?.sessions?.get(sessionId)
+        ?.let { ChatSessionContext(it.directory, it.workspaceId) }
+    private val _sessionWorkspaceId = MutableStateFlow(currentSessionContext()?.workspaceId)
+    private val contextReadiness = MutableStateFlow(ChatContextReadiness(currentSessionContext()))
+    private val reloadRevision = MutableStateFlow(0L)
+    private var historyGeneration = 0L
+    private var olderLoadJob: Job? = null
+    private val catalogRevision = MutableStateFlow(0L)
+    // Main.immediate collectors in init can run before the constructor returns.
+    // Keep all state they access initialized before launching them.
+    private val _fileSearchResults = MutableStateFlow<List<String>>(emptyList())
+    val fileSearchResults: StateFlow<List<String>> = _fileSearchResults
+    private var fileSearchJob: Job? = null
+    private var resolvedForkTarget: ForkTarget? = null
+    internal val forks = ForkController(
+        viewModelScope, ::forkTarget, ::isServerConnected, { _screenActive.value },
+        history = { target, cursor ->
+            api.listMessagesPage(conn, target.sessionId, limit = 100, before = cursor,
+                directory = target.directory, workspaceId = target.workspaceId)
+        },
+        create = { target, messageId ->
+            api.forkSession(conn, target.sessionId, messageId, target.directory, target.workspaceId,
+                current = { forkTarget() == target && getSessionDirectory() == target.directory &&
+                    isServerConnected() && _screenActive.value })
+        },
+        prepare = { target, session, draft ->
+            draftRepository.saveDraft("${target.serverId}:${session.id}", draft)
+        },
+        recovery = ForkRecoveryStore.process,
+        publish = { target, session ->
+            // Recovery retains compact identity/location metadata. Never replace a richer/newer
+            // accepted session (including destination moves) merely to reopen its existing ID.
+            if (eventReducer.sessions.value.none { it.id == session.id }) eventReducer.upsertSession(target.serverId, session)
+        },
+    )
+    private fun forkTarget(): ForkTarget? {
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        if (!connection.matchesConfiguration) return null
+        val context = currentSessionContext() ?: return null
+        val revision = eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L
+        val directory = getSessionDirectory()
+        if (directory != null) {
+            return ForkTarget(serverId, sessionId, connection.configurationRevision, revision,
+                directory, context.workspaceId, context.directory).also { resolvedForkTarget = it }
+        }
+        // ON_STOP clears readiness, but does not move the source. Keep the resolved remote-workspace
+        // operation directory while an already dispatched fork is being acknowledged.
+        return resolvedForkTarget?.takeIf { it.configurationRevision == connection.configurationRevision &&
+            it.locationRevision == revision && it.sourceDirectory == context.directory && it.workspaceId == context.workspaceId }
+            ?: ForkRecoveryStore.process.findTarget(serverId, sessionId, connection.configurationRevision,
+                revision, context.directory, context.workspaceId)
+    }
+    fun openForkPicker() { forks.open() }
+    val persistentTerminals = dev.minios.ocremote.ui.screens.terminal.PersistentTerminalManager(
+        viewModelScope, api, conn, ::isServerConnected, eventReducer.terminalChanges, serverId,
+        sessions = eventReducer.sessions,
+        configurationRevision = { connectionStateRepository.configurationRevision(serverId) },
+        locationRevision = { id -> eventReducer.sessionLocationRevisions.value[id] ?: 0L },
+        connectionRevision = { connectionStateRepository.connectionSnapshot(serverId, conn).connectionRevision },
+        canOpenLog = { allowsAdditional(AdditionalApiFeature.SESSION_LOG) })
+    val schedules = dev.minios.ocremote.ui.screens.sessions.ScheduleManager(
+        viewModelScope, api, conn, ::isServerConnected, json,
+        canOpen = { allowsAdditional(AdditionalApiFeature.SCHEDULES) },
+        sessions = eventReducer.sessions,
+        configurationRevision = { connectionStateRepository.configurationRevision(serverId) },
+        locationRevision = { id -> eventReducer.sessionLocationRevisions.value[id] ?: 0L },
+        revisionChanges = combine(
+            connectionStateRepository.configurationRevisions,
+            eventReducer.sessionLocationRevisions,
+        ) { _, _ -> Unit },
+    )
+    fun openSchedules() {
+        if (sessionMenu.canOpen(ApiFeature.SCHEDULES)) eventReducer.sessions.value.firstOrNull { it.id == sessionId }?.let(schedules::open)
+    }
+    val artifacts = dev.minios.ocremote.ui.screens.sessions.ArtifactManager(
+        viewModelScope, api, conn, ::isServerConnected,
+        eventReducer.artifactChanges, eventReducer.sessions,
+        canOpen = { allowsAdditional(AdditionalApiFeature.ARTIFACTS) },
+        configurationRevision = { connectionStateRepository.configurationRevision(serverId) },
+        locationRevision = { id -> eventReducer.sessionLocationRevisions.value[id] ?: 0L },
+        revisionChanges = combine(
+            connectionStateRepository.configurationRevisions,
+            eventReducer.sessionLocationRevisions,
+        ) { _, _ -> Unit },
+    )
+    fun openArtifacts() {
+        if (sessionMenu.canOpen(ApiFeature.ARTIFACTS)) eventReducer.sessions.value.firstOrNull { it.id == sessionId }?.let(artifacts::open)
+    }
+    val sessionDetails = dev.minios.ocremote.ui.screens.sessions.SessionDetailsManager(
+        viewModelScope, api, conn, ::isServerConnected, json,
+        eventReducer.sessionDetailsChanges, eventReducer.sessions,
+        canOpen = { allowsAdditional(AdditionalApiFeature.SESSION_DETAILS) },
+        configurationRevision = { connectionStateRepository.configurationRevision(serverId) },
+        locationRevision = { id -> eventReducer.sessionLocationRevisions.value[id] ?: 0L },
+        revisionChanges = combine(
+            connectionStateRepository.configurationRevisions,
+            eventReducer.sessionLocationRevisions,
+        ) { _, _ -> Unit },
+        serverId = serverId,
+    )
+    fun openSessionDetails() {
+        if (!allowsAdditional(AdditionalApiFeature.SESSION_DETAILS) || !isServerConnected()) return
+        eventReducer.sessions.value.firstOrNull { it.id == sessionId }?.let(sessionDetails::open)
+    }
+    internal val sideQuestions = SideQuestionController(
+        viewModelScope, api, conn, dev.minios.ocremote.data.api.GenerationFiles(appContext), ::isServerConnected,
+        configurationRevision = { connectionStateRepository.configurationRevision(serverId) },
+        serverId = serverId, sessionId = sessionId, currentTarget = ::sideQuestionTarget,
+        drafts = SideQuestionDraftStore.process)
+    private fun sideQuestionTarget(): SideQuestionTarget? =
+        eventReducer.sessions.value.firstOrNull { it.id == sessionId }?.let { session ->
+            SideQuestionTarget(serverId, sessionId, connectionStateRepository.configurationRevision(serverId),
+                eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L, session.directory, session.workspaceId,
+                session.model?.providerId, session.model?.id, session.model?.variant, session.agent,
+                catalogRevision = catalogRevision.value)
+        }
+    fun openContextGeneration() { if (isV2Connection()) sideQuestions.open() }
+    internal val guiPlugins = dev.minios.ocremote.ui.screens.guiplugin.GuiPluginController(
+        viewModelScope, api.guiPlugins, conn, ::isServerConnected,
+        canOpen = { allowsAdditional(AdditionalApiFeature.GUI_PROTOTYPE) },
+        configurationRevision = { connectionStateRepository.configurationRevision(serverId) },
+        target = { currentSessionContext()?.let {
+            dev.minios.ocremote.ui.screens.guiplugin.GuiPluginTarget(sessionId, it.directory, it.workspaceId,
+                eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L)
+        } },
+    )
+    private var backgroundJob: Job? = null
+    fun backgroundSession(onResult: (dev.minios.ocremote.domain.model.SessionBackgroundResult?) -> Unit) {
+        if (!isServerConnected() || backgroundJob?.isActive == true) return
+        backgroundJob = viewModelScope.launch {
+            try { onResult(api.backgroundSession(conn, sessionId, sessionDirectory)) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { Log.e(TAG, "Unable to background session tools", e); onResult(null) }
+        }
+    }
+    val extensions = dev.minios.ocremote.ui.screens.server.ServerExtensionsController(viewModelScope, api, conn, ::isServerConnected, eventReducer.sessions)
+    fun openExtensions() {
+        eventReducer.sessions.value.firstOrNull { it.id == sessionId }?.let(extensions::open)
+    }
+    val supportsV2Features: Boolean get() = isV2Connection()
+    val supportsPersistentTerminals: Boolean get() = isV2Connection() && ServerProtocolRegistry.knownPersistentPty(conn) != false
     private fun isV2Connection() = ServerProtocolRegistry.knownProtocol(conn) == ServerProtocol.V2
-    private fun isServerConnected(): Boolean = serverId in connectionStateRepository.connectedServerIds.value
+    private fun isServerConnected(): Boolean = serverId in scopedConnectedIds.value
+    private var sessionDeleted = false
 
-    private val _isLoading = MutableStateFlow(true)
+    private fun sessionDeleteTarget(): ChatSessionDeleteTarget? {
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        if (sessionDeleted || !_screenActive.value || !connection.connected || !connection.matchesConfiguration ||
+            !connectionStateRepository.matchesSavedProfileRevision(server)
+        ) return null
+        // This reducer is already scoped to the saved server; its REST entries have no serverId.
+        val session = eventReducer.sessions.value.singleOrNull { it.id == sessionId }
+            ?.takeUnless { it.isVoiceReasoning } ?: return null
+        val directory = if (session.workspaceId != null && !isV2Connection()) {
+            getSessionDirectory()?.takeIf(String::isNotBlank) ?: return null
+        } else session.directory.takeIf(String::isNotBlank)
+        return ChatSessionDeleteTarget(serverId, session, connection,
+            eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L, directory)
+    }
+
+    internal val sessionDeletion = ChatSessionDeletion(
+        viewModelScope, ::sessionDeleteTarget,
+        delete = { target, current ->
+            api.deleteSession(conn, target.session.id, target.directory, target.session.workspaceId, current)
+        },
+        applySuccess = { target ->
+            fun sameProfile(): Boolean = connectionStateRepository.connectionSnapshot(serverId, conn).let {
+                it.matchesConfiguration && it.configurationRevision == target.connection.configurationRevision &&
+                    connectionStateRepository.matchesSavedProfileRevision(server)
+            }
+            if (!sameProfile()) return@ChatSessionDeletion false
+            // Do not wait for SSE: the remote delete already succeeded, even if SSE was disconnected.
+            sessionDeleted = true
+            if (!eventReducer.acknowledgeSessionDeletion(target.serverId, target.session)) {
+                sessionDeleted = false
+                return@ChatSessionDeletion false
+            }
+            invalidateHistoryLoad()
+            sessionWorkspace.removeDeletedSession(target.serverId, target.session.id)
+            clearDeletedSessionPreferences(target, ::sameProfile)
+            sameProfile()
+        },
+    )
+
+    private suspend fun clearDeletedSessionPreferences(target: ChatSessionDeleteTarget, sameProfile: () -> Boolean) {
+        try {
+            if (sameProfile()) settingsRepository.setSessionFavorite(target.serverId, target.session.id, false)
+            if (sameProfile()) settingsRepository.setSessionCategory(target.serverId, target.session.id, null)
+        } catch (e: Exception) {
+            e.rethrowCancellation()
+            Log.e(TAG, "Unable to clear preferences for deleted session", e)
+        }
+    }
+
+    internal fun currentSessionCopyState(): SessionCopyState = sessionCopyState(
+        sessionId, eventReducer.sessions.value.firstOrNull { it.id == sessionId }, conn.baseUrl,
+        ServerProtocolRegistry.knownProtocol(conn),
+        connectionStateRepository.connectionSnapshot(serverId, conn).matchesConfiguration,
+    )
+
+    internal fun currentSessionWebOpeningTarget(): dev.minios.ocremote.ui.navigation.SessionWebOpeningTarget? {
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        if (!connection.matchesConfiguration) return null
+        val link = currentSessionCopyState().webLink ?: return null
+        return dev.minios.ocremote.ui.navigation.SessionWebOpeningTarget(link, connection.configurationRevision)
+    }
+
+    internal suspend fun readWebOpeningPreference(): WebOpeningPreference = settingsRepository.webOpeningPreference.first()
+    internal suspend fun saveWebOpeningPreference(preference: WebOpeningPreference) =
+        settingsRepository.setWebOpeningPreference(preference)
+
+    internal val sessionCopy = combine(eventReducer.sessions, connectionStateRepository.configurationRevisions,
+        connectionStateRepository.connectionChanges, ServerProtocolRegistry.confirmedProtocols) { _, _, _, _ -> currentSessionCopyState() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), currentSessionCopyState())
+
+    private fun sessionMenuTarget(): SessionMenuTarget? {
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        if (!connection.matchesConfiguration) return null
+        val session = sessionMenuOriginalSnapshot(serverId, sessionId,
+            eventReducer.subagentEvidence.value[serverId]) ?: return null
+        return SessionMenuTarget(conn, connection.configurationRevision, connection.connectionRevision,
+            sessionId, session.directory, session.workspaceId,
+            eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L, catalogRevision.value,
+            ServerProtocolRegistry.knownProtocol(conn), connection.connected,
+            sessionCreatedAt = session.time.created.takeIf { it > 0 },
+            sessionProjectId = session.projectId.takeIf { it.isNotBlank() },
+            isVoiceReasoning = session.isVoiceReasoning)
+    }
+    internal val sessionMenu = SessionMenuState(viewModelScope, ::sessionMenuTarget, { additionalApiFeatures.value }) { target, feature ->
+        // Force an authoritative read: the facade's TTL cache has no configuration/location epochs.
+        api.featureAvailability(target.connection, feature, target.directory, force = true, current = {
+            val current = sessionMenuTarget()
+            current != null && target.copy(protocol = current.protocol) == current
+        })
+    }
+
+    private val _isLoading = MutableStateFlow(false)
     private val _screenActive = MutableStateFlow(false)
+    private val backgroundCommandScreenState = MutableStateFlow(false to 0L)
     fun setScreenActive(active: Boolean) {
         if (!active && _screenActive.value) sessionWorkspace.markViewed(workspaceKey)
+        backgroundCommandScreenState.update { if (it.first == active) it else active to (it.second + 1) }
         _screenActive.value = active
-        if (!active) saveDraft()
+        if (!active) {
+            sessionMenu.cancelRefresh()
+            saveDraft()
+        }
     }
     private var messageLoadJob: Job? = null
     private val _error = MutableStateFlow<String?>(null)
     private val _isSending = MutableStateFlow(false)
     private val _pendingPrompts = MutableStateFlow<List<PendingPromptRecord>>(emptyList())
+    private val pendingConfirmation = PendingPromptConfirmation()
+    val uncertainPrompts = combine(_pendingPrompts, eventReducer.v2Inbox) { records, inbox -> records.filter { it.uncertain && it.messageId !in inbox } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     private val _inboxActions = MutableStateFlow<Set<String>>(emptySet())
-    val inboxActions = _inboxActions.asStateFlow()
-    val queuedInbox = eventReducer.v2Inbox.map { inbox ->
-        inbox.filterValues { it.sessionId == sessionId && it.state == V2InboxState.QUEUED && it.itemType == "user" }
-            .entries.sortedBy { it.value.timestamp }.map { (id, item) ->
-                val text = ((item.payload as? JsonObject)?.get("text") as? kotlinx.serialization.json.JsonPrimitive)
-                    ?.content.orEmpty()
-                InboxQueueItem(id, text.take(500), item.delivery ?: "queue")
-            }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    internal val inboxActions = _inboxActions.asStateFlow()
 
-    fun updateInboxItem(id: String, delivery: String?, onResult: (Boolean) -> Unit) {
-        if (!isServerConnected() || id in _inboxActions.value) return
-        val item = eventReducer.v2Inbox.value[id]
-        if (item?.sessionId != sessionId || item.state != V2InboxState.QUEUED || item.itemType != "user") return
+    internal fun updateInboxItem(
+        id: String,
+        expected: PendingInboxDelivery,
+        cancel: Boolean,
+        onResult: (Boolean) -> Unit,
+    ) {
+        fun isCurrent() = isServerConnected() &&
+            eventReducer.v2Inbox.value[id]?.queuedUserDelivery(sessionId) == expected &&
+            eventReducer.promptDeliveries.value[id]?.isPromotedIn(sessionId) != true &&
+            eventReducer.messages.value[sessionId].orEmpty().none { it.id == id }
+
+        if (id in _inboxActions.value || !isCurrent()) return
         _inboxActions.update { it + id }
         viewModelScope.launch {
             try {
-                if (delivery == null) {
+                if (!isCurrent()) return@launch
+                if (cancel) {
                     api.cancelSessionInbox(conn, sessionId, id)
                     // DELETE is a no-op if delivery won the race. Never delete a delivered message.
                     try {
                         val delivered = api.getMessage(conn, sessionId, id)
-                        eventReducer.mergeMessages(sessionId, listOf(delivered))
+                        eventReducer.mergeMessages(sessionId, listOf(delivered), serverId = serverId)
                     } catch (e: dev.minios.ocremote.data.api.OpenCodeHttpException) {
                         if (e.statusCode != 404) throw e
                         Log.d(TAG, "Cancelled inbox item has no transcript entry")
                         eventReducer.confirmV2InboxCancellation(sessionId, id)
                     }
-                } else api.changeSessionInboxDelivery(conn, sessionId, id, delivery)
+                } else api.changeSessionInboxDelivery(conn, sessionId, id, expected.alternative.wireValue)
                 reconcileV2Inbox()
                 onResult(true)
             } catch (e: Exception) {
@@ -355,7 +656,7 @@ class ChatViewModel @Inject constructor(
     private val _providers = MutableStateFlow<List<ProviderInfo>>(emptyList())
     private val _hiddenModels = MutableStateFlow<Set<String>>(emptySet())
     private val _defaultModels = MutableStateFlow<Map<String, String>>(emptyMap())
-    private val _selectedModel = MutableStateFlow<ModelSelection?>(null)
+    private val _modelChoice = MutableStateFlow(ChatModelChoice())
     private val _configuredModel = MutableStateFlow<ModelSelection?>(null)
     private val _modelDefaultsReady = MutableStateFlow(false)
     private var hiddenModelsLoaded = false
@@ -365,27 +666,69 @@ class ChatViewModel @Inject constructor(
     private val _historyComplete = MutableStateFlow(false)
     private val _historyLoaded = MutableStateFlow(false)
     val historyLoaded: StateFlow<Boolean> = _historyLoaded
+    private val _historyError = MutableStateFlow<String?>(null)
+    val historyError = _historyError.asStateFlow()
     /** The directory of this session's project — sent as x-opencode-directory so the server resolves the correct project context. */
-    private var sessionDirectory: String? = eventReducer.sessions.value
-        .firstOrNull { it.id == sessionId }
+    private var sessionDirectory: String? = eventReducer.subagentEvidence.value[serverId]?.sessions?.get(sessionId)
         ?.directory
         ?.takeIf { it.isNotBlank() }
-    /** Signals when [loadSession] has finished (successfully or with error), so that terminal
-     *  creation can wait for [sessionDirectory] to be populated. */
-    private val sessionLoaded = CompletableDeferred<Unit>()
     private val _agents = MutableStateFlow<List<AgentInfo>>(emptyList())
     /** Pair(agentName, explicitlySelected) — using a single flow avoids race between flag and value */
     private val _selectedAgent = MutableStateFlow("build" to false)
-    private val _selectedVariant = MutableStateFlow<Pair<String?, Boolean>>(null to false)
     private val _commands = MutableStateFlow<List<CommandInfo>>(emptyList())
-    private val terminalWorkspace = ServerTerminalRegistry.workspaceFor(serverId, api, conn)
-    val terminalTabs: StateFlow<List<TerminalTabUi>> = terminalWorkspace.tabList
-    val activeTerminalTabId: StateFlow<String?> = terminalWorkspace.activeTabId
-    /** Incremented on active terminal tab updates — observe to trigger recomposition. */
-    val terminalVersion: StateFlow<Long> = terminalWorkspace.activeVersion
-    val terminalConnected: StateFlow<Boolean> = terminalWorkspace.activeConnected
-    val terminalFontSizeSp: StateFlow<Float> = terminalWorkspace.activeFontSizeSp
-    val terminalEmulator: TerminalEmulator get() = terminalWorkspace.activeEmulator()
+    private val terminalWorkspaceFlow = MutableStateFlow(ServerTerminalRegistry.workspaceFor(server, api, _sessionWorkspaceId.value))
+    private val legacyTerminalScope = MutableStateFlow<LegacyTerminalScope?>(null)
+    private val sessionLoadEpochs = combine(connectionStateRepository.connectionChanges, eventReducer.sessionLocationRevisions) { _, locations ->
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        Triple(connection.configurationRevision, connection.connectionRevision, locations[sessionId] ?: 0L)
+    }.distinctUntilChanged()
+    private val terminalTargetChanges = combine(
+        sessionLoadEpochs, ServerProtocolRegistry.confirmedProtocols.map { it[conn] }.distinctUntilChanged(),
+    ) { _, _ -> Unit }
+
+    private fun updateSessionWorkspace(workspaceId: String?) {
+        if (_sessionWorkspaceId.value == workspaceId) return
+        terminalWorkspaceFlow.value = ServerTerminalRegistry.workspaceFor(server, api, workspaceId)
+        _sessionWorkspaceId.value = workspaceId
+    }
+
+    private fun currentTerminalTarget(): UnifiedTerminalController.TerminalTarget? {
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        if (!_screenActive.value || !connection.matchesConfiguration || !connection.connected) return null
+        val session = eventReducer.subagentEvidence.value[serverId]?.sessions?.get(sessionId) ?: return null
+        val location = eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L
+        val directory = if (ServerProtocolRegistry.knownProtocol(conn) == ServerProtocol.V1) {
+            val scoped = legacyTerminalScope.value ?: return null
+            scoped.target.takeIf {
+                scoped.context == ChatSessionContext(session.directory, session.workspaceId) &&
+                    it.configuration == connection.configurationRevision && it.connection == connection.connectionRevision &&
+                    it.location == location
+            }?.session?.directory ?: return null
+        } else getSessionDirectory() ?: return null
+        return UnifiedTerminalController.TerminalTarget(session.copy(directory = directory), connection.configurationRevision,
+            connection.connectionRevision, location)
+    }
+
+    internal val terminal = UnifiedTerminalController(
+        viewModelScope, api, conn, terminalWorkspaceFlow, persistentTerminals, serverId = serverId, target = ::currentTerminalTarget,
+    )
+    val terminalTabs = terminal.tabs
+    val activeTerminalTabId = terminal.activeId
+    val terminalVersion = terminal.version
+    val terminalConnected = terminal.inputEnabled
+    val terminalFontSizeSp = terminal.fontSize
+    val terminalEmulator: TerminalEmulator get() = terminal.emulator
+    internal val terminalScopeReady = combine(
+        legacyTerminalScope, contextReadiness, _screenActive, scopedConnectedIds, terminalTargetChanges,
+    ) { _, readiness, active, ids, _ ->
+        when {
+            !active -> null
+            serverId !in ids -> false
+            currentTerminalTarget() != null -> true
+            readiness.context == currentSessionContext() && readiness.ready != null -> false
+            else -> null
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     // ============ Draft Persistence ============
     /** Draft text for the input field — survives navigation / app restart. */
@@ -398,6 +741,9 @@ class ChatViewModel @Inject constructor(
 
     /** Draft attachment URIs (content:// URIs as strings) — survives navigation / app restart. */
     private val _draftAttachmentUris = MutableStateFlow<List<String>>(emptyList())
+    private var draftAttachmentSources: Map<String, kotlinx.serialization.json.JsonElement> = emptyMap()
+    private val _draftImageDetails = MutableStateFlow<List<DraftImageDetails?>>(emptyList())
+    internal val draftImageDetails = _draftImageDetails.asStateFlow()
     val draftAttachmentUris: StateFlow<List<String>> = _draftAttachmentUris
 
     /** Set of file paths that have been confirmed by user selection from the popup */
@@ -413,6 +759,9 @@ class ChatViewModel @Inject constructor(
     )
     val confirmBeforeSend = settingsRepository.confirmBeforeSend.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), false
+    )
+    val dictationToggleMode = settingsRepository.dictationToggleMode.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), false,
     )
     val compactMessages = settingsRepository.compactMessages.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), false
@@ -484,6 +833,26 @@ class ChatViewModel @Inject constructor(
     private val _hasOlderMessages = MutableStateFlow(false)
     /** Whether a "load older" request is in flight. */
     private val _isLoadingOlder = MutableStateFlow(false)
+    private val _subagentJobs = MutableStateFlow<BackgroundSubagentSnapshot?>(null)
+    private var subagentJobsSupported: Boolean? = null
+    private val subagentRefreshBudget = SubagentRefreshBudget()
+    private val subagentRefreshMutex = kotlinx.coroutines.sync.Mutex()
+    internal val backgroundCommands = BackgroundCommandsController(
+        viewModelScope,
+        ServerBackgroundCommandsBackend(api.backgroundCommandsApi),
+        ownerLocationRevision = { eventReducer.sessionLocationRevisions.value[it] ?: 0L },
+    ) { target ->
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        val (active, screenRevision) = backgroundCommandScreenState.value
+        active && connection.matchesConfiguration && connection.connected && isV2Connection() &&
+            target.serverId == serverId && target.parentSessionId == sessionId &&
+            target.connection == conn &&
+            target.configurationRevision == connection.configurationRevision &&
+            target.connectionRevision == connection.connectionRevision &&
+            target.locationRevision == (eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L) &&
+            target.screenRevision == screenRevision &&
+            target.directory == getSessionDirectory()
+    }
 
     val uiState: StateFlow<ChatUiState> = combine(
         eventReducer.sessions,
@@ -494,14 +863,13 @@ class ChatViewModel @Inject constructor(
         _isLoading,
         _error,
         _isSending,
-        _selectedModel,
+        _modelChoice,
         _configuredModel,
         _allProviders,
         _providers,
         _defaultModels,
         _agents,
         _selectedAgent,
-        _selectedVariant,
         _commands,
         _hasOlderMessages,
         _isLoadingOlder,
@@ -510,17 +878,16 @@ class ChatViewModel @Inject constructor(
         _hiddenModels,
         _modelDefaultsReady,
         _historyComplete,
+        _subagentJobs,
+        eventReducer.subagentEvidence,
+        eventReducer.v2Inbox,
     ) { args ->
         @Suppress("UNCHECKED_CAST")
-        val allSessions = args[0] as List<Session>
-        val allMessages = args[1] as Map<String, List<Message>>
-        val allParts = args[2] as Map<String, List<Part>>
         val statuses = args[3] as Map<String, SessionStatus>
-        val pendingInteractions = args[4] as List<PendingInteraction>
         val loading = args[5] as Boolean
         val error = args[6] as String?
         val sending = args[7] as Boolean
-        val selectedModel = args[8] as ModelSelection?
+        val modelChoice = args[8] as ChatModelChoice
         val configuredModel = args[9] as ModelSelection?
         val allProviders = args[10] as List<ProviderInfo>
         val providers = args[11] as List<ProviderInfo>
@@ -530,28 +897,53 @@ class ChatViewModel @Inject constructor(
         val agentSelection = args[14] as Pair<String, Boolean>
         val selectedAgent = agentSelection.first
         val isAgentExplicitlySelected = agentSelection.second
-        val variantSelection = args[15] as Pair<String?, Boolean>
-        val commands = args[16] as List<CommandInfo>
-        val hasOlderMessages = args[17] as Boolean
-        val isLoadingOlder = args[18] as Boolean
-        val pendingPrompts = args[19] as List<PendingPromptRecord>
-        val promptDeliveries = args[20] as Map<String, PromptDeliveryInfo>
-        val hiddenModels = args[21] as Set<String>
-        val defaultsReady = args[22] as Boolean
-        val historyComplete = args[23] as Boolean
+        val commands = args[15] as List<CommandInfo>
+        val hasOlderMessages = args[16] as Boolean
+        val isLoadingOlder = args[17] as Boolean
+        val pendingPrompts = args[18] as List<PendingPromptRecord>
+        val promptDeliveries = args[19] as Map<String, PromptDeliveryInfo>
+        val hiddenModels = args[20] as Set<String>
+        val defaultsReady = args[21] as Boolean
+        val historyComplete = args[22] as Boolean
+        val subagentSnapshot = args[23] as BackgroundSubagentSnapshot?
+        val subagentJobs = subagentSnapshot?.jobs.orEmpty()
+        val subagentEvidence = (args[24] as Map<String, dev.minios.ocremote.data.repository.ScopedSubagentEvidence>)[serverId]
+            ?: dev.minios.ocremote.data.repository.ScopedSubagentEvidence(serverId)
+        val inbox = args[25] as Map<String, V2InboxInfo>
         fun deliveryFor(messageId: String) = when (promptDeliveries[messageId]?.state) {
             PromptDeliveryState.PROMOTED -> MessageDelivery.PROMOTED
             else -> MessageDelivery.QUEUED
         }
 
-        val session = allSessions.find { it.id == sessionId }
-        val interactionSessionIds = descendantSessionIds(allSessions, sessionId)
-        val sessionMessages = allMessages[sessionId] ?: emptyList()
+        val session = subagentEvidence.sessions[sessionId]
+        val interactionSessionIds = descendantSessionIds(subagentEvidence.sessions.values.toList(), sessionId)
+        val sourceHistory = scopedChatMessages(serverId, sessionId, subagentEvidence)
+        val sourceParts = sourceHistory.associate { it.info.id to it.parts }
+        val sessionMessages = sourceHistory.map { it.info }
         val confirmedMessageIds = sessionMessages.asSequence().map { it.id }.toSet()
         val pendingById = pendingPrompts.associateBy { it.messageId }
+        val queued = inbox.filter { (id, item) ->
+            item.queuedUserDelivery(sessionId) != null && id !in confirmedMessageIds &&
+                promptDeliveries[id]?.isPromotedIn(sessionId) != true
+        }
         val optimisticMessages = pendingPrompts
-            .filterNot { it.messageId in confirmedMessageIds }
-            .map { it.toChatMessage(deliveryFor(it.messageId)) }
+            .filterNot {
+                val id = it.messageId
+                id in confirmedMessageIds ||
+                    inbox[id]?.let { item -> item.sessionId == sessionId && item.state == V2InboxState.CANCELLED } == true ||
+                    it.uncertain && id !in promptDeliveries && id !in queued
+            }
+            .map {
+                it.toChatMessage(deliveryFor(it.messageId)).copy(
+                    pendingInboxDelivery = queued[it.messageId]?.queuedUserDelivery(sessionId),
+                )
+            } + queued.entries.filterNot { it.key in pendingById }.map { (id, item) ->
+                // Show server-originated requests immediately, including payloads that cannot
+                // safely be persisted as a complete local prompt for recovery.
+                item.toInboxPreview(id).toChatMessage().copy(
+                    pendingInboxDelivery = item.queuedUserDelivery(sessionId),
+                )
+            }
         val revertState = session?.revert
 
         val chatMessages = run {
@@ -565,7 +957,7 @@ class ChatViewModel @Inject constructor(
             suppressRepeatedPatchCards(
                 (visible.map { msg ->
                     val pending = pendingById[msg.id]
-                    val authoritativeParts = allParts[msg.id].orEmpty()
+                    val authoritativeParts = sourceParts[msg.id].orEmpty()
                     ChatMessage(
                         message = msg,
                         parts = authoritativeParts.ifEmpty { pending?.toLocalParts().orEmpty() },
@@ -588,7 +980,7 @@ class ChatViewModel @Inject constructor(
         }
 
         val effectiveModel = resolveChatModelSelection(
-            selected = selectedModel,
+            selected = modelChoice.model,
             messages = sessionMessages,
             configuredModel = configuredModel,
             agentModel = agents.firstOrNull { it.name == effectiveAgent }?.model,
@@ -629,12 +1021,8 @@ class ChatViewModel @Inject constructor(
 
         val currentModel = providers.find { it.id == effectiveModel?.providerId }
             ?.models?.get(effectiveModel?.modelId)
-        // Match the Web UI by preserving the variant order supplied by the server.
-        val availableVariants = currentModel?.variants?.keys?.toList() ?: emptyList()
 
         ChatUiState(
-            serverSupportsSharing = dev.minios.ocremote.data.api.ServerProtocolRegistry.knownProtocol(conn) !=
-                dev.minios.ocremote.data.api.ServerProtocol.V2,
             sessionTitle = session?.title ?: "Chat",
             sessionLoaded = session != null,
             parentSessionId = session?.parentId,
@@ -642,7 +1030,12 @@ class ChatViewModel @Inject constructor(
             messages = chatMessages,
             revert = revertState,
             sessionStatus = statuses[sessionId] ?: SessionStatus.Idle,
-            pendingInteractions = pendingInteractions.filter { it.sessionId in interactionSessionIds },
+            pendingInteractions = subagentEvidence.pending.filter { it.sessionId in interactionSessionIds },
+            subagentActivities = projectSubagentActivities(serverId, sessionId,
+                chatMessages.flatMap { it.parts }.filterIsInstance<Part.Tool>(),
+                subagentEvidence, subagentJobs),
+            activeBackgroundSubagents = if (isV2Connection())
+                activeBackgroundSubagentJobs(serverId, sessionId, subagentEvidence, subagentSnapshot) else emptyList(),
             isLoading = loading,
             error = error,
             isSending = sending,
@@ -656,14 +1049,10 @@ class ChatViewModel @Inject constructor(
             totalOutputTokens = totalOutputTokens,
             agents = agents.filter { it.mode != "subagent" && !it.hidden },
             selectedAgent = effectiveAgent,
-            variantNames = availableVariants,
-            selectedVariant = (if (variantSelection.second) variantSelection.first
-                else if (selectedModel == null) session?.model?.variant else null)
-                ?.takeIf { it in availableVariants },
+            selectedVariant = modelChoice.variantFor(effectiveModel, session?.model, currentModel?.variants?.keys.orEmpty()),
             commands = commands,
             hasOlderMessages = hasOlderMessages,
             isLoadingOlder = isLoadingOlder,
-            shareUrl = session?.share?.url,
             contextWindow = currentModel?.limit?.context ?: 0,
             lastContextTokens = lastContextTokens,
             contextUsage = contextUsage,
@@ -675,7 +1064,36 @@ class ChatViewModel @Inject constructor(
     )
 
     init {
-        _pendingPrompts.value = pendingPromptRepository.getForSession(sessionId)
+        viewModelScope.launch {
+            combine(terminalTargetChanges, contextReadiness, legacyTerminalScope, _screenActive) { _, _, _, _ -> Unit }
+                .collect { terminal.contextChanged() }
+        }
+        viewModelScope.launch {
+            combine(connectionStateRepository.configurationRevisions, eventReducer.sessionLocationRevisions,
+                contextReadiness) { _, _, _ -> Unit }.collect { forks.contextChanged() }
+        }
+        viewModelScope.launch {
+            combine(connectionStateRepository.connectionChanges, eventReducer.subagentEvidence,
+                eventReducer.sessionLocationRevisions, catalogRevision, contextReadiness) { _, _, _, _, _ -> Unit }
+                .collect { sessionMenu.contextChanged() }
+        }
+        viewModelScope.launch {
+            ServerProtocolRegistry.confirmedProtocols.collect { sessionMenu.contextChanged() }
+        }
+        viewModelScope.launch {
+            combine(scopedConnectedIds, connectionStateRepository.configurationRevisions,
+                eventReducer.sessions, eventReducer.sessionLocationRevisions) { _, _, _, _ -> Unit }
+                .collect { guiPlugins.contextChanged() }
+        }
+        viewModelScope.launch {
+            scopedConnectedIds.map { serverId in it }.distinctUntilChanged().collect(sideQuestions::connectionChanged)
+        }
+        viewModelScope.launch {
+            combine(eventReducer.sessions, eventReducer.sessionLocationRevisions,
+                connectionStateRepository.configurationRevisions, catalogRevision) { _, _, _, _ -> Unit }
+                .collect { sideQuestions.contextChanged() }
+        }
+        _pendingPrompts.value = pendingPromptRepository.getForSession(serverId, sessionId)
         viewModelScope.launch {
             combine(eventReducer.messages, eventReducer.v2Inbox) { messages, inbox -> messages to inbox }
                 .collect { (messagesBySession, inbox) ->
@@ -688,7 +1106,7 @@ class ChatViewModel @Inject constructor(
                 }
                 if (confirmedPending.isNotEmpty()) {
                     val reconciledIds = confirmedPending.mapTo(mutableSetOf()) { it.messageId }
-                    confirmedPending.forEach { pendingPromptRepository.remove(it.messageId) }
+                    confirmedPending.forEach { pendingPromptRepository.remove(serverId, it.messageId) }
                     _pendingPrompts.value = _pendingPrompts.value.filterNot { it.messageId in reconciledIds }
                 }
                 val knownIds = _pendingPrompts.value.mapTo(mutableSetOf()) { it.messageId }
@@ -698,31 +1116,34 @@ class ChatViewModel @Inject constructor(
                     ) return@mapNotNull null
                     val payload = item.payload as? JsonObject ?: return@mapNotNull null
                     V2InboxItem(id, sessionId, item.itemType.orEmpty(), payload,
-                        item.delivery ?: "queue", TimeInfo(item.timestamp)).toPendingPromptRecord()
+                        item.delivery ?: "queue", TimeInfo(item.timestamp)).toPendingPromptRecord()?.copy(serverId = serverId)
                 }
                 if (restored.isNotEmpty()) {
-                    restored.forEach(pendingPromptRepository::save)
+                    restored.forEach { record ->
+                        try { pendingPromptRepository.save(record) }
+                        catch (e: Exception) { Log.e(TAG, "Unable to persist server inbox copy", e); _error.value = e.message }
+                    }
                     _pendingPrompts.value = (_pendingPrompts.value + restored).sortedBy { it.createdAt }
                 }
             }
         }
 
         // Restore draft from disk
-        val draft = draftRepository.getDraft(workspaceKey) ?: draftRepository.getDraft(sessionId)
+        val draft = draftRepository.getDraft(workspaceKey)
         if (draft != null) {
-            if (draft.selectedProviderId != null && draft.selectedModelId != null) {
-                _selectedModel.value = ModelSelection(draft.selectedProviderId, draft.selectedModelId)
-            }
+            val model = if (draft.selectedProviderId != null && draft.selectedModelId != null) {
+                ModelSelection(draft.selectedProviderId, draft.selectedModelId)
+            } else null
+            _modelChoice.value = ChatModelChoice(model, draft.selectedVariant?.takeIf { it.isNotBlank() })
             _draftText.value = draft.text
             _draftAttachmentUris.value = draft.imageUris
+            draftAttachmentSources = draft.attachmentSources
+            _draftImageDetails.value = draft.imageDetails
             if (draft.confirmedFilePaths.isNotEmpty()) {
                 _confirmedFilePaths.value = draft.confirmedFilePaths.toSet()
             }
             if (!draft.selectedAgent.isNullOrBlank()) {
                 _selectedAgent.value = draft.selectedAgent to true
-            }
-            if (!draft.selectedVariant.isNullOrBlank()) {
-                _selectedVariant.value = draft.selectedVariant to true
             }
         }
 
@@ -736,38 +1157,74 @@ class ChatViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            settingsRepository.terminalFontSize.collect { size ->
-                terminalWorkspace.setDefaultFontSize(size)
-            }
+            combine(terminalWorkspaceFlow, settingsRepository.terminalFontSize) { workspace, size -> workspace to size }
+                .collect { (workspace, size) -> workspace.setDefaultFontSize(size); terminal.setDefaultFont(size) }
         }
 
         viewModelScope.launch {
             currentMessageLimit = settingsRepository.initialMessageCount.first()
-            combine(connectionStateRepository.connectedServerIds, _screenActive) { ids, active ->
-                active to (serverId in ids)
+            val screen = combine(_screenActive, reloadRevision, sessionLoadEpochs) { active, revision, epochs ->
+                Triple(active, revision, epochs)
+            }
+            combine(scopedConnectedIds, screen, eventReducer.subagentEvidence.map { evidence ->
+                evidence[serverId]?.sessions?.get(sessionId)?.let { ChatSessionContext(it.directory, it.workspaceId) }
+            }.distinctUntilChanged()) { ids, active, context ->
+                Triple(active, serverId in ids, context)
             }
                 .distinctUntilChanged()
-                .collectLatest { (active, connected) ->
-                    terminalWorkspace.setServerAvailable(connected)
-                    if (active && connected) {
+                .collectLatest { (screen, connected, context) ->
+                    val active = screen.first
+                    invalidateHistoryLoad()
+                    _subagentJobs.value = null
+                    legacyTerminalScope.value = null
+                    updateSessionWorkspace(context?.workspaceId)
+                    contextReadiness.value = ChatContextReadiness(context)
+                    sessionPromptable = false
+                    fileSearchJob?.cancel()
+                    _fileSearchResults.value = emptyList()
+                    if (active && connected && !sessionDeleted) {
+                        _isLoading.value = true
+                        _historyError.value = null
+                        currentMessageLimit = settingsRepository.initialMessageCount.first()
                         _modelDefaultsReady.value = false
                         configLoaded = false
                         agentsLoaded = false
                         providersLoaded = false
-                        loadSession()
+                        if (!loadSession()) { _isLoading.value = false; return@collectLatest }
                         reconcileV2Inbox()
-                        loadMessages()
+                        if (getSessionDirectory() != null) loadMessages() else _isLoading.value = false
                         loadPendingRequests()
-                        loadProviders()
-                        loadAgents()
-                        loadCommands()
                     } else {
                         messageLoadJob?.cancel()
                         _isLoading.value = false
                         _isLoadingOlder.value = false
-                        _error.value = null
+                        _historyError.value = null
                     }
                 }
+        }
+        viewModelScope.launch {
+            api.catalogChanges.collect { changed -> if (changed == conn) catalogRevision.update { it + 1 } }
+        }
+        viewModelScope.launch {
+            combine(contextReadiness, _screenActive, scopedConnectedIds, catalogRevision) { ready, active, connected, revision ->
+                Triple(ready, active && serverId in connected, revision)
+            }.collectLatest { (ready, available, _) ->
+                _modelDefaultsReady.value = false
+                providersLoaded = false
+                configLoaded = false
+                agentsLoaded = false
+                _allProviders.value = emptyList()
+                _providers.value = emptyList()
+                _defaultModels.value = emptyMap()
+                _configuredModel.value = null
+                _agents.value = emptyList()
+                _commands.value = emptyList()
+                if (available && ready.ready == true && ready.context == currentSessionContext()) {
+                    loadProviders()
+                    loadAgents()
+                    loadCommands()
+                }
+            }
         }
         viewModelScope.launch {
             while (true) {
@@ -775,8 +1232,8 @@ class ChatViewModel @Inject constructor(
                 if (_screenActive.value && isServerConnected()) {
                     if (isV2Connection()) {
                         reconcileV2Inbox()
-                        loadPendingRequests()
                     }
+                    loadPendingRequests()
                     reconcileActiveStatus()
                 }
             }
@@ -798,6 +1255,147 @@ class ChatViewModel @Inject constructor(
                 }
                 wasBusy = busy
             }
+        }
+        viewModelScope.launch {
+            val invocations = eventReducer.subagentEvidence.map { sources ->
+                val evidence = sources[serverId] ?: dev.minios.ocremote.data.repository.ScopedSubagentEvidence(serverId)
+                scopedChatMessages(serverId, sessionId, evidence).flatMap { it.parts }.filterIsInstance<Part.Tool>()
+                    .filter { it.tool == "task" || it.tool == "subagent" }
+                    .map { it.id to subagentChildId(it) }
+            }.distinctUntilChanged()
+            combine(contextReadiness, _screenActive, scopedConnectedIds, invocations) { ready, active, ids, keys ->
+                Triple(ready, active && serverId in ids, keys)
+            }.collectLatest { (ready, available, _) ->
+                _subagentJobs.value = null
+                if (available && ready.ready == true && ready.context == currentSessionContext()) {
+                    subagentJobsSupported = null
+                    subagentRefreshBudget.reset()
+                    while (kotlin.coroutines.coroutineContext.isActive) {
+                        // Independent of parent activity and other reconciliation; no request can
+                        // keep this screen-owned pass alive indefinitely.
+                        withTimeoutOrNull(12_000) { reconcileSubagents() }
+                        delay(15_000)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            combine(
+                contextReadiness,
+                backgroundCommandScreenState,
+                connectionStateRepository.connectionChanges,
+                eventReducer.sessionLocationRevisions,
+            ) { ready, screen, _, locations ->
+                val (active, screenRevision) = screen
+                val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+                val directory = ready.directory
+                if (active && connection.matchesConfiguration && connection.connected && isV2Connection() &&
+                    ready.ready == true && ready.context == currentSessionContext() &&
+                    !directory.isNullOrBlank()
+                ) {
+                    BackgroundCommandsBinding(
+                        serverId, sessionId, conn, connection.configurationRevision, directory,
+                        connectionRevision = connection.connectionRevision,
+                        locationRevision = locations[sessionId] ?: 0L,
+                        screenRevision = screenRevision,
+                    )
+                } else null
+            }.distinctUntilChanged().collect { target ->
+                backgroundCommands.bind(
+                    target,
+                    eventReducer.sessionDetailsChanges
+                        .filter { it == null || it == sessionId }
+                        .map { Unit },
+                )
+            }
+        }
+
+    }
+
+    internal fun refreshBackgroundWork() {
+        if (!_screenActive.value || !isServerConnected() || !isV2Connection()) return
+        backgroundCommands.refresh()
+        viewModelScope.launch { withTimeoutOrNull(12_000) { reconcileSubagents() } }
+    }
+
+    private suspend fun reconcileSubagents() {
+        if (!subagentRefreshMutex.tryLock()) return
+        try {
+            if (!_screenActive.value || !isServerConnected()) return
+            val directory = getSessionDirectory() ?: return
+            val context = currentSessionContext()
+            val configuration = connectionStateRepository.configurationRevision(serverId)
+            fun current() = _screenActive.value && isServerConnected() &&
+                configuration == connectionStateRepository.configurationRevision(serverId) &&
+                context == currentSessionContext() && directory == getSessionDirectory()
+            // The background endpoint is authoritative even without a currently loaded
+            // invocation card (bounded history, nested work, or parent already idle).
+            if (isV2Connection() && subagentJobsSupported != false) {
+                try {
+                    val jobs = api.listSubagentJobs(conn, sessionId)
+                    if (!current()) return
+                    subagentJobsSupported = jobs != null
+                    _subagentJobs.value = jobs?.let { BackgroundSubagentSnapshot(serverId, sessionId, it) }
+                } catch (e: Exception) {
+                    e.rethrowCancellation()
+                    Log.e(TAG, "Failed to reconcile subagent jobs", e)
+                    _subagentJobs.value = null
+                }
+            }
+            val evidence = eventReducer.subagentEvidence.value[serverId]
+                ?: dev.minios.ocremote.data.repository.ScopedSubagentEvidence(serverId)
+            val tools = scopedChatMessages(serverId, sessionId, evidence).flatMap { it.parts }.filterIsInstance<Part.Tool>()
+                .filter { it.tool == "task" || it.tool == "subagent" }
+            val invocations = tools.mapNotNull { tool -> subagentChildId(tool)?.let { it to tool.id } }
+                .groupBy({ it.first }, { it.second })
+            if (evidence.sessions[sessionId]?.let {
+                it.directory == context?.directory && it.workspaceId == context?.workspaceId
+            } != true) return
+            val jobs = _subagentJobs.value?.jobs.orEmpty()
+            val activities = projectSubagentActivities(serverId, sessionId, tools, evidence, jobs)
+            val backgroundIds = jobs.filter { it.status == "running" && it.completed == null }
+                .map { it.childSessionId }.distinct()
+            val candidates = subagentRefreshBudget.select(activities, invocations, backgroundIds)
+            if (candidates.isEmpty()) return
+            val children = subagentRecoveryChildren(serverId, evidence, candidates, isV2Connection(),
+                directory, context?.workspaceId)
+            if (children.isEmpty()) return
+            val statusChildren = (children.filter { it.statusInParentScope }.map { it.sessionId } +
+                backgroundIds).toSet()
+            if (statusChildren.isNotEmpty()) {
+                val revision = eventReducer.captureSubagentRevision(serverId)
+                try {
+                    val statuses = api.listSessionStatuses(conn, directory, context?.workspaceId)
+                    if (!current()) return
+                    val values = if (isV2Connection()) statusChildren.associateWith { statuses[it] ?: SessionStatus.Idle }
+                        else statuses.filterKeys { it in statusChildren }
+                    // V1 omission is unknown, never an Idle observation, and out-of-location
+                    // children are not part of this response's reconciliation set at all.
+                    eventReducer.reconcileSubagentStatuses(serverId, revision, values,
+                        if (isV2Connection()) emptySet() else statusChildren - values.keys)
+                } catch (e: Exception) {
+                    e.rethrowCancellation()
+                    Log.e(TAG, "Failed to reconcile child session statuses", e)
+                }
+            }
+            // Eight child reads per pass, round-robin, never recursively reload history or all servers.
+            children.forEach { target ->
+                val childId = target.sessionId
+                val sessionRevision = eventReducer.captureChildSessionRevision(serverId, childId)
+                try {
+                    val child = api.getSession(conn, childId, target.directory, target.workspaceId)
+                    if (!current()) return
+                    val expectedParent = jobs.filter { it.childSessionId == childId }
+                        .maxByOrNull { it.started }?.parentSessionId ?: sessionId
+                    if (child.id == childId && child.parentId == expectedParent)
+                        eventReducer.reconcileChildSession(serverId, child, sessionRevision)
+                } catch (e: Exception) {
+                    e.rethrowCancellation()
+                    Log.e(TAG, "Failed to reconcile child session", e)
+                }
+            }
+        } finally {
+            subagentRefreshMutex.unlock()
         }
     }
 
@@ -862,11 +1460,14 @@ class ChatViewModel @Inject constructor(
     }
 
     private suspend fun reconcileV2Inbox() {
-        if (!isV2Connection()) return
+        if (!isV2Connection() || !isServerConnected()) return
+        val configuration = connectionStateRepository.configurationRevision(serverId)
         try {
             val revision = eventReducer.captureV2InboxRevision()
             val session = api.getSession(conn, sessionId, sessionDirectory)
             val inbox = api.listSessionInbox(conn, sessionId)
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (!isServerConnected() || configuration != connectionStateRepository.configurationRevision(serverId)) return
             eventReducer.upsertSession(serverId, session)
             eventReducer.reconcileV2Inbox(
                 sessionId,
@@ -876,13 +1477,54 @@ class ChatViewModel @Inject constructor(
                 },
                 revision,
             )
+            markPendingUncertain(_pendingPrompts.value.filter { System.currentTimeMillis() - it.createdAt > 10_000 }.mapTo(mutableSetOf()) { it.messageId })
         } catch (e: Exception) {
             e.rethrowCancellation()
             Log.e(TAG, "Failed to reconcile v2 session inbox", e)
         }
+        reconcileStoredPendingPrompts()
+    }
+
+    /** Reconcile old local copies without loading the entire chat or resending any request. */
+    private suspend fun reconcileStoredPendingPrompts() {
+        if (!_screenActive.value || !isServerConnected()) return
+        val directory = getSessionDirectory() ?: return
+        val context = currentSessionContext()
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        val location = eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L
+        fun current() = _screenActive.value && isServerConnected() &&
+            connection == connectionStateRepository.connectionSnapshot(serverId, conn) &&
+            directory == getSessionDirectory() && context == currentSessionContext() &&
+            location == (eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L)
+        val confirmed = withTimeoutOrNull(8_000) {
+            pendingConfirmation.confirm(_pendingPrompts.value, serverId, sessionId, ::current,
+                fetch = { record -> api.getMessage(conn, sessionId, record.messageId) },
+                failed = { error ->
+                    // Failed GET (including 404) leaves the copy intact; never infer failed delivery.
+                    Log.w(TAG, "Pending confirmation unavailable: ${error.javaClass.simpleName}")
+                })
+        } ?: return
+        if (!current()) return
+        val removed = confirmed.filterTo(mutableSetOf()) { pendingPromptRepository.remove(serverId, it) }
+        if (removed.isNotEmpty()) {
+            _pendingPrompts.update { records -> records.filterNot { it.messageId in removed } }
+            Log.i(TAG, "Confirmed ${removed.size} stored prompt(s) by exact ID")
+        }
+        // Do not merge an old isolated message into the recent-history window or move the scroll position.
     }
 
     private suspend fun reconcileActiveStatus() {
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        if (!connection.connected) return
+        val directory = getSessionDirectory() ?: return
+        val context = currentSessionContext()
+        val locationRevision = eventReducer.sessionLocationRevisions.value[sessionId]
+        val statusRevision = eventReducer.captureSessionStatusRevision()
+        fun isCurrent() = _screenActive.value &&
+            connection == connectionStateRepository.connectionSnapshot(serverId, conn) &&
+            context == currentSessionContext() && directory == getSessionDirectory() &&
+            locationRevision == eventReducer.sessionLocationRevisions.value[sessionId] &&
+            statusRevision == eventReducer.captureSessionStatusRevision()
         val localStatus = eventReducer.sessionStatuses.value[sessionId]
         val hasRunningTool = eventReducer.messages.value[sessionId].orEmpty().any { message ->
             eventReducer.parts.value[message.id].orEmpty().any { part ->
@@ -893,12 +1535,16 @@ class ChatViewModel @Inject constructor(
         if (localStatus !is SessionStatus.Busy && !hasRunningTool && !hasPending) return
 
         try {
-            val remoteStatus = api.listSessionStatuses(conn, sessionDirectory)[sessionId] ?: SessionStatus.Idle
+            val remoteStatus = api.listSessionStatuses(conn, directory, context?.workspaceId)[sessionId] ?: SessionStatus.Idle
+            if (!isCurrent()) return
             if (hasPending || remoteStatus is SessionStatus.Idle && (localStatus !is SessionStatus.Idle || hasRunningTool)) {
-                val messages = api.listMessages(conn, sessionId, limit = 50, directory = sessionDirectory)
-                eventReducer.mergeMessages(sessionId, messages)
+                val messages = api.listMessages(conn, sessionId, limit = 50, directory = directory)
+                if (!isCurrent()) return
+                eventReducer.mergeMessages(sessionId, messages, serverId = serverId)
+                reconcilePendingPrompts(messages, minimumAgeMs = 10_000L)
             }
-            eventReducer.updateSessionStatus(sessionId, remoteStatus)
+            // A delayed REST snapshot must not resurrect execution after an SSE interrupt (or ABA).
+            eventReducer.reconcileChildStatuses(statusRevision, mapOf(sessionId to remoteStatus))
         } catch (e: Exception) {
             e.rethrowCancellation()
             if (BuildConfig.DEBUG) Log.d(TAG, "Failed to reconcile active status for $sessionId: ${e.message}")
@@ -906,54 +1552,111 @@ class ChatViewModel @Inject constructor(
     }
 
     /** Load the session info to get its directory for correct project context. */
-    private suspend fun loadSession() {
+    private suspend fun loadSession(): Boolean {
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        suspend fun requireCurrentConnection() {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (sessionDeleted || !connection.connected || connection != connectionStateRepository.connectionSnapshot(serverId, conn))
+                throw CancellationException("Session connection changed")
+        }
+        val requestedContext = currentSessionContext()
+        var resolvedContext = requestedContext
+        var resolvedDirectory: String? = null
+        var resolved = false
+        var parentLocation = 0L
         try {
-            val session = api.getSession(conn, sessionId, directory = sessionDirectory)
+            val family = loadScopedSessionFamily(
+                reducer = eventReducer,
+                serverId = serverId,
+                sessionId = sessionId,
+                maxSessions = MAX_CHILD_SESSIONS,
+                fetchParent = { api.getSession(conn, sessionId, directory = sessionDirectory) },
+                resolveDirectory = { session ->
+                    parentLocation = eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L
+                    if (session.workspaceId != null && !isV2Connection())
+                        api.getServerPaths(conn, session.directory, session.workspaceId).directory else session.directory
+                },
+                fetchChildren = { parent, directory, remaining ->
+                    api.listChildSessions(conn, parent.id, directory, remaining, parent.workspaceId)
+                },
+                requireCurrent = ::requireCurrentConnection,
+                onChildError = { parent, error -> Log.e(TAG, "Failed to load children for session $parent", error) },
+                onParentScopeResolved = { session, directory ->
+                    val context = ChatSessionContext(session.directory, session.workspaceId)
+                    if (ServerProtocolRegistry.knownProtocol(conn) == ServerProtocol.V1 &&
+                        currentSessionContext() == context && parentLocation == (eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L)
+                    ) {
+                        // Ordinary terminals only need the authoritative parent/workspace path.
+                        // Child enumeration, inbox and message history are unrelated to PTY scope.
+                        updateSessionWorkspace(session.workspaceId)
+                        legacyTerminalScope.value = LegacyTerminalScope(context, UnifiedTerminalController.TerminalTarget(
+                            session.copy(directory = directory), connection.configurationRevision, connection.connectionRevision, parentLocation,
+                        ))
+                    }
+                },
+            )
+            val session = family.session
+            val context = ChatSessionContext(session.directory, session.workspaceId)
+            if (currentSessionContext() != context || parentLocation != (eventReducer.sessionLocationRevisions.value[sessionId] ?: 0L)) {
+                return false
+            }
+            updateSessionWorkspace(session.workspaceId)
+            val directory = family.directory
+            sessionDirectory = directory
+            resolvedDirectory = directory
+            resolvedContext = context
             sessionPromptable = sessionAcceptsPrompts(session)
-            if (session.directory.isNotBlank()) {
-                sessionDirectory = session.directory
-                if (BuildConfig.DEBUG) Log.d(TAG, "Session directory resolved")
-            }
-            val sessions = mutableListOf(session)
-            val queue = ArrayDeque<String>().apply { add(session.id) }
-            val visited = mutableSetOf(session.id)
-            while (queue.isNotEmpty() && visited.size < MAX_CHILD_SESSIONS) {
-                val parentId = queue.removeFirst()
-                val children = try {
-                    api.listChildSessions(conn, parentId, directory = sessionDirectory)
-                        .filter { visited.add(it.id) }
-                } catch (e: Exception) {
-                    e.rethrowCancellation()
-                    Log.e(TAG, "Failed to load children for session $parentId", e)
-                    emptyList()
-                }
-                sessions += children
-                children.forEach { queue.addLast(it.id) }
-            }
-            eventReducer.setSessions(serverId, sessions)
+            resolved = true
         } catch (e: Exception) {
             e.rethrowCancellation()
+            resolved = false
+            sessionPromptable = false
+            _historyError.value = appContext.getString(R.string.workspace_context_unavailable)
             Log.e(TAG, "Failed to load session info", e)
         } finally {
-            sessionLoaded.complete(Unit)
+            if (currentSessionContext() == resolvedContext) {
+                contextReadiness.value = ChatContextReadiness(resolvedContext, resolvedDirectory, resolved)
+            }
         }
+        return resolved
+    }
+
+    private fun invalidateHistoryLoad() {
+        historyGeneration++
+        messageLoadJob?.cancel()
+        olderLoadJob?.cancel()
+        olderMessagesCursor = null
+        _hasOlderMessages.value = false
+        _isLoadingOlder.value = false
+    }
+
+    fun retryLoading() {
+        if (getSessionDirectory() == null) reloadSession() else loadMessages()
     }
 
     fun loadMessages() {
         if (!isServerConnected()) return
-        messageLoadJob?.cancel()
+        val directory = getSessionDirectory() ?: return
+        val context = currentSessionContext()
+        invalidateHistoryLoad()
+        val generation = historyGeneration
+        suspend fun requireCurrent() {
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (generation != historyGeneration || context != currentSessionContext()) throw CancellationException("History context changed")
+        }
         _historyComplete.value = false
         messageLoadJob = viewModelScope.launch {
             _isLoading.value = true
-            _error.value = null
+            _historyError.value = null
             try {
                 val initialLimit = fastInitialMessageLimit(currentMessageLimit)
                 val firstPage = api.listMessagesPage(
                     conn,
                     sessionId,
                     limit = initialLimit,
-                    directory = sessionDirectory,
+                    directory = directory,
                 )
+                requireCurrent()
                 val messages = firstPage.messages.toMutableList()
                 val revertMessageId = eventReducer.sessions.value.find { it.id == sessionId }?.revert?.messageId
                 var nextCursor = firstPage.nextCursor
@@ -961,7 +1664,7 @@ class ChatViewModel @Inject constructor(
                 var recoveryPages = 0
 
                 olderMessagesCursor = nextCursor
-                eventReducer.mergeMessages(sessionId, messages)
+                eventReducer.mergeMessages(sessionId, messages, serverId = serverId)
                 _historyComplete.value = firstPage.nextCursor == null
                 _historyLoaded.value = true
                 reconcilePendingPrompts(
@@ -998,16 +1701,17 @@ class ChatViewModel @Inject constructor(
                             sessionId,
                             limit = pageLimit,
                             before = requestedCursor,
-                            directory = sessionDirectory,
+                            directory = directory,
                         )
                     } catch (e: Exception) {
                         e.rethrowCancellation()
                         Log.e(TAG, "Failed to preload older messages", e)
                         break
                     }
+                    requireCurrent()
                     messages += olderPage.messages
                     knownIds += olderPage.messages.map { it.info.id }
-                    eventReducer.mergeMessages(sessionId, olderPage.messages)
+                    eventReducer.mergeMessages(sessionId, olderPage.messages, serverId = serverId)
                     _historyComplete.value = olderPage.nextCursor == null
                     if (needsRevertHistory) recoveryPages++
                     nextCursor = olderPage.nextCursor?.takeUnless { it == requestedCursor }
@@ -1026,6 +1730,7 @@ class ChatViewModel @Inject constructor(
                 }
             } catch (e: Exception) {
                 e.rethrowCancellation()
+                requireCurrent()
                 Log.e(TAG, "Failed to load messages", e)
                 // On OOM or other memory errors, retry with a smaller limit
                 if (e is OutOfMemoryError || (e.cause is OutOfMemoryError)) {
@@ -1036,44 +1741,43 @@ class ChatViewModel @Inject constructor(
                             conn,
                             sessionId,
                             limit = currentMessageLimit,
-                            directory = sessionDirectory,
+                            directory = directory,
                         )
+                        requireCurrent()
                         val messages = page.messages
                         olderMessagesCursor = page.nextCursor
-                        eventReducer.mergeMessages(sessionId, messages)
+                        eventReducer.mergeMessages(sessionId, messages, serverId = serverId)
                         _historyComplete.value = page.nextCursor == null
                         _historyLoaded.value = true
                         _hasOlderMessages.value = page.nextCursor != null
                         if (BuildConfig.DEBUG) Log.d(TAG, "Retry succeeded: loaded ${messages.size} messages (limit=$currentMessageLimit)")
                     } catch (retryEx: Exception) {
                         retryEx.rethrowCancellation()
+                        requireCurrent()
                         Log.e(TAG, "Retry also failed", retryEx)
-                        _error.value = retryEx.message ?: "Failed to load messages"
+                        _historyError.value = retryEx.message ?: "Failed to load messages"
                     }
                 } else {
-                    _error.value = e.message ?: "Failed to load messages"
+                    _historyError.value = e.message ?: "Failed to load messages"
                 }
             } finally {
-                _isLoading.value = false
-                _isLoadingOlder.value = false
+                if (generation == historyGeneration) {
+                    _isLoading.value = false
+                    _isLoadingOlder.value = false
+                }
             }
         }
     }
 
     fun reloadSession() {
         if (!isServerConnected()) return
+        invalidateHistoryLoad()
         _isLoading.value = true
-        _error.value = null
-        olderMessagesCursor = null
-        _hasOlderMessages.value = false
-        eventReducer.clearSessionHistory(sessionId)
+        _historyError.value = null
 
-        viewModelScope.launch {
-            currentMessageLimit = settingsRepository.initialMessageCount.first()
-            loadSession()
-            loadPendingRequests()
-            loadMessages()
-        }
+        legacyTerminalScope.value = null
+        contextReadiness.value = ChatContextReadiness(currentSessionContext())
+        reloadRevision.update { it + 1 }
     }
 
     /**
@@ -1081,8 +1785,11 @@ class ChatViewModel @Inject constructor(
      * The server returns the N most recent messages, so we simply request more.
      */
     fun loadOlderMessages() {
-        if (!isServerConnected()) return
-        viewModelScope.launch {
+        if (!isServerConnected() || _isLoadingOlder.value || messageLoadJob?.isActive == true || olderLoadJob?.isActive == true) return
+        val directory = getSessionDirectory() ?: return
+        val context = currentSessionContext()
+        val generation = historyGeneration
+        olderLoadJob = viewModelScope.launch {
             var nextCursor: String? = olderMessagesCursor ?: return@launch
             _isLoadingOlder.value = true
             try {
@@ -1097,8 +1804,10 @@ class ChatViewModel @Inject constructor(
                         sessionId,
                         limit = currentMessageLimit,
                         before = requestedCursor,
-                        directory = sessionDirectory,
+                        directory = directory,
                     )
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    if (generation != historyGeneration || context != currentSessionContext()) return@launch
                     messages += page.messages
                     _historyComplete.value = page.nextCursor == null
                     knownIds += page.messages.map { it.info.id }
@@ -1110,7 +1819,7 @@ class ChatViewModel @Inject constructor(
                     recoveryPages < MAX_REVERT_RECOVERY_PAGES &&
                     needsOlderHistoryForRevert(knownIds, revertMessageId)
                 )
-                eventReducer.mergeMessages(sessionId, messages)
+                eventReducer.mergeMessages(sessionId, messages, serverId = serverId)
                 olderMessagesCursor = nextCursor
                 _hasOlderMessages.value = nextCursor != null
                 if (BuildConfig.DEBUG) {
@@ -1124,7 +1833,7 @@ class ChatViewModel @Inject constructor(
                 e.rethrowCancellation()
                 Log.e(TAG, "Failed to load older messages", e)
             } finally {
-                _isLoadingOlder.value = false
+                if (generation == historyGeneration) _isLoadingOlder.value = false
             }
         }
     }
@@ -1135,58 +1844,21 @@ class ChatViewModel @Inject constructor(
      * Must be called after loadSession() so sessionDirectory is set.
      */
     private suspend fun loadPendingRequests() {
+        val directory = getSessionDirectory() ?: return
+        val context = currentSessionContext()
         try {
             val revision = eventReducer.pendingSnapshotRevision()
-            val allPermissions = api.listPendingPermissions(conn, directory = sessionDirectory)
-            val allQuestions = api.listPendingQuestions(conn, directory = sessionDirectory)
-            val interactionSessionIds = descendantSessionIds(eventReducer.sessions.value, sessionId)
-            val sessionPermissions = allPermissions
-                .filter { it.sessionId in interactionSessionIds }
-                .map { req ->
-                    SseEvent.PermissionAsked(
-                        id = req.id,
-                        sessionId = req.sessionId,
-                        permission = req.permission,
-                        patterns = req.patterns,
-                        always = req.always,
-                        metadata = req.metadata,
-                        tool = req.tool,
-                    )
-                }
-            val sessionQuestions = allQuestions
-                .filter { it.sessionId in interactionSessionIds }
-                .map { req ->
-                    SseEvent.QuestionAsked(
-                        id = req.id,
-                        sessionId = req.sessionId,
-                        questions = req.questions.map { q ->
-                            SseEvent.QuestionAsked.Question(
-                                header = q.header,
-                                question = q.question,
-                                multiple = q.multiple,
-                                custom = q.custom,
-                                options = q.options.map { o ->
-                                    SseEvent.QuestionAsked.Option(
-                                        label = o.label,
-                                        description = o.description
-                                    )
-                                }
-                            )
-                        },
-                        tool = req.tool
-                    )
-                }
-            val applied = eventReducer.replacePendingRequestsForSessions(
-                sessionIds = interactionSessionIds,
-                permissions = sessionPermissions,
-                questions = sessionQuestions,
-                expectedRevision = revision,
-            )
+            val subagentRevision = eventReducer.captureSubagentRevision(serverId)
+            val allPermissions = api.listPendingPermissions(conn, directory = directory, workspaceId = context?.workspaceId)
+            val allQuestions = api.listPendingQuestions(conn, directory = directory, workspaceId = context?.workspaceId)
+            if (currentSessionContext() != context || getSessionDirectory() != directory) return
+            val result = reconcileChatPendingResponse(eventReducer, serverId, sessionId, directory, context?.workspaceId,
+                isV2Connection(), subagentRevision, revision, allPermissions, allQuestions)
             Log.i(
                 TAG,
-                "Pending requests loaded: session=$sessionId descendants=${interactionSessionIds.size} " +
-                    "permissions=${sessionPermissions.size}/${allPermissions.size} " +
-                    "questions=${sessionQuestions.size}/${allQuestions.size} applied=$applied",
+                "Pending requests loaded: session=$sessionId descendants=${result.sessionCount} " +
+                    "permissions=${result.permissionCount}/${allPermissions.size} " +
+                    "questions=${result.questionCount}/${allQuestions.size} applied=${result.scopedApplied}/${result.generalApplied}",
             )
         } catch (e: Exception) {
             e.rethrowCancellation()
@@ -1197,8 +1869,12 @@ class ChatViewModel @Inject constructor(
     // Removed initModelFromMessages as it's handled reactively
 
     private suspend fun loadProviders() {
+        val context = currentSessionContext()
+        val directory = getSessionDirectory() ?: return
         try {
-            val response = api.getProviders(conn, sessionDirectory)
+            val response = api.getProviders(conn, directory, context?.workspaceId)
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (context != currentSessionContext() || directory != getSessionDirectory()) return
             _allProviders.value = response.providers
             applyProviderFilter()
             _defaultModels.value = response.default
@@ -1209,7 +1885,10 @@ class ChatViewModel @Inject constructor(
             Log.e(TAG, "Failed to load providers", e)
         }
         try {
-            _configuredModel.value = configuredModelSelection(api.getConfig(conn, sessionDirectory).model)
+            val config = api.getConfig(conn, directory, context?.workspaceId)
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (context != currentSessionContext() || directory != getSessionDirectory()) return
+            _configuredModel.value = configuredModelSelection(config.model)
             configLoaded = true
         } catch (e: Exception) {
             e.rethrowCancellation()
@@ -1232,8 +1911,12 @@ class ChatViewModel @Inject constructor(
     }
 
     private suspend fun loadAgents() {
+        val context = currentSessionContext()
+        val directory = getSessionDirectory() ?: return
         try {
-            val agents = api.listAgents(conn, sessionDirectory)
+            val agents = api.listAgents(conn, directory, context?.workspaceId)
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (context != currentSessionContext() || directory != getSessionDirectory()) return
             _agents.value = agents
             agentsLoaded = true
             _modelDefaultsReady.value = providersLoaded && configLoaded && hiddenModelsLoaded
@@ -1249,8 +1932,12 @@ class ChatViewModel @Inject constructor(
     }
 
     private suspend fun loadCommands() {
+        val context = currentSessionContext()
+        val directory = getSessionDirectory() ?: return
         try {
-            val commands = api.listCommands(conn)
+            val commands = api.listCommands(conn, directory, context?.workspaceId)
+            kotlin.coroutines.coroutineContext.ensureActive()
+            if (context != currentSessionContext() || directory != getSessionDirectory()) return
             _commands.value = commands
             if (BuildConfig.DEBUG) Log.d(TAG, "Loaded ${commands.size} commands: ${commands.map { it.name }}")
         } catch (e: Exception) {
@@ -1259,16 +1946,22 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    fun selectVariant(name: String?) {
-        val model = currentModelSelection()
-        val variants = _providers.value.firstOrNull { it.id == model?.providerId }
-            ?.models?.get(model?.modelId)?.variants.orEmpty()
-        _selectedVariant.value = name?.takeIf { it in variants } to true
+    fun selectVariant(providerId: String, modelId: String, name: String?) {
+        val model = ModelSelection(providerId, modelId)
+        val variants = _providers.value.chatModelVariants(model)
+        if (variants.isEmpty() || (name != null && name !in variants)) return
+        _modelChoice.value = ChatModelChoice(model, name)
     }
 
     fun selectModel(providerId: String, modelId: String) {
-        _selectedVariant.value = null to false
-        _selectedModel.value = ModelSelection(providerId, modelId)
+        val model = ModelSelection(providerId, modelId)
+        val choice = _modelChoice.value
+        if (choice.model == model) return
+        val variant = if (currentModelSelection(selected = choice.model) == model) {
+            val sessionModel = eventReducer.sessions.value.firstOrNull { it.id == sessionId }?.model
+            choice.variantFor(model, sessionModel, _providers.value.chatModelVariants(model))
+        } else null
+        _modelChoice.value = ChatModelChoice(model, variant)
     }
 
     private fun currentAgentSelection(): String {
@@ -1285,9 +1978,12 @@ class ChatViewModel @Inject constructor(
             .maxByOrNull { it.time.created }?.agent ?: selected
     }
 
-    private fun currentModelSelection(agent: String = currentAgentSelection()): ModelSelection? =
+    private fun currentModelSelection(
+        agent: String = currentAgentSelection(),
+        selected: ModelSelection? = _modelChoice.value.model,
+    ): ModelSelection? =
         resolveChatModelSelection(
-            selected = _selectedModel.value,
+            selected = selected,
             messages = eventReducer.messages.value[sessionId].orEmpty(),
             configuredModel = _configuredModel.value,
             agentModel = _agents.value.firstOrNull { it.name == agent }?.model,
@@ -1302,13 +1998,6 @@ class ChatViewModel @Inject constructor(
 
     // ============ @ File Mention Search ============
 
-    /** File search results for @-autocomplete */
-    private val _fileSearchResults = MutableStateFlow<List<String>>(emptyList())
-    val fileSearchResults: StateFlow<List<String>> = _fileSearchResults
-
-    /** Debounce job for file search */
-    private var fileSearchJob: Job? = null
-
     /** Search files and directories for @-mention autocomplete. Debounced by 200ms. */
     fun searchFilesForMention(query: String) {
         if (!isServerConnected()) return
@@ -1317,15 +2006,18 @@ class ChatViewModel @Inject constructor(
             // Show recent/top files immediately with no debounce
             fileSearchJob = viewModelScope.launch {
                 try {
+                    val location = resolvedSessionContext() ?: return@launch
                     val results = api.findFiles(
                         conn = conn,
                         query = "",
                         dirs = "true",
-                        directory = sessionDirectory,
-                        limit = 15
+                        directory = location.first,
+                        limit = 15,
+                        workspaceId = location.second,
                     )
                     _fileSearchResults.value = results
                 } catch (e: Exception) {
+                    e.rethrowCancellation()
                     Log.e(TAG, "File search failed", e)
                     _fileSearchResults.value = emptyList()
                 }
@@ -1335,15 +2027,18 @@ class ChatViewModel @Inject constructor(
         fileSearchJob = viewModelScope.launch {
             delay(150) // debounce
             try {
+                val location = resolvedSessionContext() ?: return@launch
                 val results = api.findFiles(
                     conn = conn,
                     query = query,
                     dirs = "true",
-                    directory = sessionDirectory,
-                    limit = 15
+                    directory = location.first,
+                    limit = 15,
+                    workspaceId = location.second,
                 )
                 _fileSearchResults.value = results
             } catch (e: Exception) {
+                e.rethrowCancellation()
                 Log.e(TAG, "File search failed", e)
                 _fileSearchResults.value = emptyList()
             }
@@ -1352,12 +2047,8 @@ class ChatViewModel @Inject constructor(
 
     /** Add a confirmed file path (user selected it from the popup) */
     fun confirmFilePath(path: String) {
+        if (getSessionDirectory() == null || path !in _fileSearchResults.value) return
         _confirmedFilePaths.value = _confirmedFilePaths.value + path
-    }
-
-    /** Remove a confirmed file path */
-    fun removeFilePath(path: String) {
-        _confirmedFilePaths.value = _confirmedFilePaths.value - path
     }
 
     /** Clear file search results (e.g. when popup is closed) */
@@ -1388,6 +2079,7 @@ class ChatViewModel @Inject constructor(
         val current = _draftAttachmentUris.value.toMutableList()
         if (index in current.indices) {
             current.removeAt(index)
+            _draftImageDetails.update { details -> details.filterIndexed { i, _ -> i != index } }
             _draftAttachmentUris.value = current
         }
     }
@@ -1396,35 +2088,55 @@ class ChatViewModel @Inject constructor(
     fun clearDraft() {
         _draftText.value = ""
         _draftAttachmentUris.value = emptyList()
+        _draftImageDetails.value = emptyList()
+        draftAttachmentSources = emptyMap()
         draftRepository.clearDraft(workspaceKey)
-        draftRepository.clearDraft(sessionId)
         sessionWorkspace.updateDraft(workspaceKey, false)
     }
 
     /** Persist current draft to disk. */
     private fun saveDraft() {
         val agentPair = _selectedAgent.value
+        val modelChoice = _modelChoice.value
         val draft = dev.minios.ocremote.data.repository.Draft(
             text = _draftText.value,
             imageUris = _draftAttachmentUris.value,
+            attachmentSources = draftAttachmentSources.filterKeys { it in _draftAttachmentUris.value },
+            imageDetails = _draftImageDetails.value,
             confirmedFilePaths = _confirmedFilePaths.value.toList(),
             selectedAgent = agentPair.first.takeIf { agentPair.second },
-            selectedVariant = _selectedVariant.value.first,
-            selectedProviderId = _selectedModel.value?.providerId,
-            selectedModelId = _selectedModel.value?.modelId,
+            selectedVariant = modelChoice.variant,
+            selectedProviderId = modelChoice.model?.providerId,
+            selectedModelId = modelChoice.model?.modelId,
         )
         draftRepository.saveDraft(workspaceKey, draft)
         sessionWorkspace.updateDraft(workspaceKey, draft.text.isNotBlank() || draft.imageUris.isNotEmpty())
     }
 
     override fun onCleared() {
+        forks.retainForNavigation()
+        sideQuestions.retainForNavigation()
         closeTerminalSession()
         super.onCleared()
         saveDraft()
     }
 
     /** Get the session directory for building file:// URLs */
-    fun getSessionDirectory(): String? = sessionDirectory
+    fun getSessionDirectory(): String? = contextReadiness.value.takeIf { it.ready == true && it.context == currentSessionContext() }?.directory
+
+    suspend fun resolvedSessionContext(): Pair<String, String?>? {
+        if (!isServerConnected()) return null
+        _screenActive.first { it }
+        val readiness = combine(contextReadiness, _screenActive, scopedConnectedIds, eventReducer.sessions) { ready, active, connected, sessions ->
+            val current = sessions.firstOrNull { it.id == sessionId }?.let { ChatSessionContext(it.directory, it.workspaceId) }
+            when {
+                !active || serverId !in connected -> ChatContextReadiness(current, ready = false)
+                ready.context == current && ready.ready != null -> ready
+                else -> null
+            }
+        }.filterNotNull().first()
+        return readiness.directory?.takeIf { readiness.ready == true }?.let { it to readiness.context?.workspaceId }
+    }
 
     fun sendMessage(text: String, attachments: List<PromptPart> = emptyList()): Boolean {
         if (!isServerConnected()) return false
@@ -1445,31 +2157,30 @@ class ChatViewModel @Inject constructor(
         return sendParts(parts)
     }
 
-    private fun sendParts(parts: List<PromptPart>): Boolean {
-        if (!sessionPromptable) return false
+    private fun sendParts(originalParts: List<PromptPart>): Boolean {
+        // /btw is reserved locally even if a caller bypasses the composer or V2 is unavailable.
+        // Do this before pending storage, attachment staging or any server prompt/history mutation.
+        val text = originalParts.filter { it.type == "text" }.joinToString("") { it.text.orEmpty() }
+        if (sideQuestionCommand(text) != null || isObsoleteSessionSharingPrompt(text)) return false
+        val parts = originalParts.map { part ->
+            if (part.type == "file" && part.source == null) part.copy(source = draftAttachmentSources[part.url]) else part
+        }
+        if (!sessionPromptable || getSessionDirectory() == null) return false
         if (_isSending.value) return false
+        _error.value = null
         _isSending.value = true
         voiceController.stopSpeaking()
 
         val agent = currentAgentSelection()
-        val model = currentModelSelection(agent)
-        val requestModel = if (isV2Connection() && _selectedModel.value == null && !_selectedVariant.value.second) null else model
+        val modelChoice = _modelChoice.value
+        val model = currentModelSelection(agent, modelChoice.model)
+        val requestModel = if (isV2Connection() && modelChoice.model == null && modelChoice.variant == null) null else model
         val requestAgent = if (isV2Connection() && !_selectedAgent.value.second) null else agent
-        val variant = (if (_selectedVariant.value.second) _selectedVariant.value.first
-            else if (_selectedModel.value == null) eventReducer.sessions.value.firstOrNull { it.id == sessionId }?.model?.variant
-            else null)?.takeIf {
-            it in _providers.value.firstOrNull { provider -> provider.id == model?.providerId }
-                ?.models?.get(model?.modelId)?.variants.orEmpty()
-        }
+        val sessionModel = eventReducer.sessions.value.firstOrNull { it.id == sessionId }?.model
+        val variant = modelChoice.variantFor(model, sessionModel, _providers.value.chatModelVariants(model))
         val messageId = MessageIdGenerator.next()
-        val draftSnapshot = Draft(
-            text = _draftText.value,
-            imageUris = _draftAttachmentUris.value,
-            confirmedFilePaths = _confirmedFilePaths.value.toList(),
-            selectedAgent = _selectedAgent.value.first.takeIf { _selectedAgent.value.second },
-            selectedVariant = _selectedVariant.value.first,
-        )
         val pending = PendingPromptRecord(
+            serverId = serverId,
             messageId = messageId,
             sessionId = sessionId,
             parts = parts,
@@ -1479,11 +2190,20 @@ class ChatViewModel @Inject constructor(
             directory = sessionDirectory,
             createdAt = System.currentTimeMillis(),
         )
-        pendingPromptRepository.save(pending)
+        try {
+            pendingPromptRepository.save(pending)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to persist outgoing prompt", e)
+            _error.value = e.message
+            _isSending.value = false
+            return false
+        }
         _pendingPrompts.value = _pendingPrompts.value + pending
+        val configuration = connectionStateRepository.configurationRevision(serverId)
 
         viewModelScope.launch {
             try {
+                if (!isServerConnected() || configuration != connectionStateRepository.configurationRevision(serverId)) return@launch
                 api.promptAsync(
                     conn = conn,
                     sessionId = sessionId,
@@ -1492,24 +2212,25 @@ class ChatViewModel @Inject constructor(
                     model = requestModel,
                     agent = requestAgent,
                     variant = variant,
-                    directory = sessionDirectory
+                    directory = pending.directory
                 )
+                kotlin.coroutines.coroutineContext.ensureActive()
+                if (!isServerConnected() || configuration != connectionStateRepository.configurationRevision(serverId)) return@launch
                 eventReducer.updateSessionStatus(sessionId, SessionStatus.Busy)
                 reconcileV2Inbox()
                 if (BuildConfig.DEBUG) Log.d(TAG, "Sent prompt to session $sessionId (${parts.size} parts)")
                 reconcilePendingMessage(messageId)
             } catch (e: Exception) {
+                e.rethrowCancellation()
                 Log.e(TAG, "Failed to send message", e)
+                if (!isServerConnected() || configuration != connectionStateRepository.configurationRevision(serverId)) return@launch
                 _error.value = e.message ?: "Failed to send message"
                 val definiteHttpFailure = e is dev.minios.ocremote.data.api.ServerAuthenticationException ||
                     (e is dev.minios.ocremote.data.api.OpenCodeHttpException && e.statusCode in 400..499) ||
                     (e is RuntimeException && e.message?.startsWith("prompt_async failed:") == true)
                 if (definiteHttpFailure) {
                     eventReducer.updateSessionStatus(sessionId, SessionStatus.Idle)
-                    pendingPromptRepository.remove(messageId)
-                    _pendingPrompts.value = _pendingPrompts.value.filterNot { it.messageId == messageId }
-                    delay(50)
-                    restoreDraftAfterFailedSend(draftSnapshot)
+                    markPendingUncertain(setOf(messageId))
                 } else {
                     reconcilePendingMessage(messageId)
                 }
@@ -1521,27 +2242,33 @@ class ChatViewModel @Inject constructor(
     }
 
     private suspend fun reconcilePendingMessage(messageId: String) {
-        var latestMessages = emptyList<MessageWithParts>()
+        val configuration = connectionStateRepository.configurationRevision(serverId)
         for (delayMs in listOf(150L, 400L, 1_000L, 2_000L, 4_000L)) {
             delay(delayMs)
+            if (!isServerConnected() || configuration != connectionStateRepository.configurationRevision(serverId)) return
             if (_pendingPrompts.value.none { it.messageId == messageId }) return
             try {
                 val messages = api.listMessages(conn, sessionId, limit = 20)
-                latestMessages = messages
-                eventReducer.mergeMessages(sessionId, messages)
+                kotlin.coroutines.coroutineContext.ensureActive()
+                if (!isServerConnected() || configuration != connectionStateRepository.configurationRevision(serverId)) return
+                eventReducer.mergeMessages(sessionId, messages, serverId = serverId)
                 if (messages.any { it.info.id == messageId }) return
             } catch (e: Exception) {
+                e.rethrowCancellation()
                 Log.e(TAG, "Failed to reconcile pending message $messageId", e)
             }
         }
-        if (latestMessages.isNotEmpty()) {
-            reconcilePendingPrompts(authoritative = latestMessages, minimumAgeMs = 0L)
-        }
+        markPendingUncertain(setOf(messageId))
     }
 
     private fun reconcilePendingPrompts(authoritative: List<MessageWithParts>, minimumAgeMs: Long) {
         // Absence from transcript does not disprove durable admission to the V2 inbox.
         if (isV2Connection()) return
+        if (authoritative.isEmpty()) {
+            markPendingUncertain(_pendingPrompts.value.filter { System.currentTimeMillis() - it.createdAt >= minimumAgeMs }
+                .mapTo(mutableSetOf()) { it.messageId })
+            return
+        }
         val staleIds = missingPendingPromptIds(
             pending = _pendingPrompts.value,
             authoritative = authoritative,
@@ -1550,41 +2277,38 @@ class ChatViewModel @Inject constructor(
         )
         if (staleIds.isEmpty()) return
         val stale = _pendingPrompts.value.filter { it.messageId in staleIds }
-        stale.forEach { pendingPromptRepository.remove(it.messageId) }
-        _pendingPrompts.value = _pendingPrompts.value.filterNot { it.messageId in staleIds }
-        stale.firstOrNull()?.let(::restoreMissingPendingPrompt)
-        Log.w(TAG, "Removed ${stale.size} unconfirmed pending prompt(s) for session $sessionId")
+        markPendingUncertain(staleIds)
+        Log.w(TAG, "Retained ${stale.size} unconfirmed pending prompt(s) for session $sessionId")
     }
 
-    private fun restoreMissingPendingPrompt(pending: PendingPromptRecord) {
-        if (_draftText.value.isNotBlank() || _draftAttachmentUris.value.isNotEmpty()) return
-        val text = pending.parts
-            .filter { it.type == "text" }
-            .mapNotNull(PromptPart::text)
-            .filter(String::isNotBlank)
-            .joinToString("\n")
-        val imageUris = pending.parts
-            .filter { it.type == "file" }
-            .mapNotNull(PromptPart::url)
-        val draft = Draft(
-            text = text,
-            imageUris = imageUris,
-            selectedAgent = pending.agent,
-            selectedVariant = pending.variant,
-        )
-        _draftText.value = draft.text
-        _draftAttachmentUris.value = draft.imageUris
-        draftRepository.saveDraft(workspaceKey, draft)
-        _revertedDraftEvent.tryEmit(RevertedDraftPayload(draft.text, draft.imageUris))
+    private fun markPendingUncertain(ids: Set<String>) {
+        val confirmed = eventReducer.messages.value[sessionId].orEmpty().mapTo(mutableSetOf()) { it.id }
+        val admitted = eventReducer.v2Inbox.value
+        _pendingPrompts.value.filter { it.messageId in ids && it.messageId !in confirmed && it.messageId !in admitted && !it.uncertain }.forEach { record ->
+            val updated = record.copy(uncertain = true)
+            try { pendingPromptRepository.save(updated) }
+            catch (e: Exception) { Log.e(TAG, "Unable to persist uncertain delivery state", e) }
+            _pendingPrompts.update { items -> items.map { if (it.messageId == updated.messageId) updated else it } }
+        }
     }
 
-    private fun restoreDraftAfterFailedSend(snapshot: Draft) {
-        if (_draftText.value.isNotBlank() || _draftAttachmentUris.value.isNotEmpty()) return
-        _draftText.value = snapshot.text
-        _draftAttachmentUris.value = snapshot.imageUris
-        _confirmedFilePaths.value = snapshot.confirmedFilePaths.toSet()
-        draftRepository.saveDraft(workspaceKey, snapshot)
-        _revertedDraftEvent.tryEmit(RevertedDraftPayload(snapshot.text, snapshot.imageUris))
+    fun copyPendingToDraft(messageId: String) {
+        val pending = _pendingPrompts.value.firstOrNull { it.messageId == messageId } ?: return
+        val text = pending.parts.filter { it.type == "text" }.mapNotNull { it.text }.joinToString("\n")
+        _draftText.value = listOf(_draftText.value, text).filter { it.isNotBlank() }.joinToString("\n\n")
+        val previousUris = _draftAttachmentUris.value
+        val recoveredUris = pending.parts.filter { it.type == "file" }.mapNotNull { it.url }.distinct()
+        _draftAttachmentUris.value = previousUris + recoveredUris.filterNot { it in previousUris }
+        draftAttachmentSources = draftAttachmentSources + pending.parts.mapNotNull { part -> part.url?.let { url -> part.source?.let { url to it } } }.toMap()
+        saveDraft()
+        _revertedDraftEvent.tryEmit(RevertedDraftPayload(_draftText.value, _draftAttachmentUris.value))
+    }
+
+    fun dismissPendingCopy(messageId: String) {
+        try {
+            check(pendingPromptRepository.remove(serverId, messageId)) { "Unable to discard local copy" }
+            _pendingPrompts.update { it.filterNot { record -> record.messageId == messageId } }
+        } catch (e: Exception) { Log.e(TAG, "Unable to discard local pending copy", e); _error.value = e.message }
     }
 
     /**
@@ -1598,22 +2322,35 @@ class ChatViewModel @Inject constructor(
         reply: String,
         onResult: (Boolean) -> Unit = {},
     ) {
-        if (!isServerConnected()) {
+        val connection = connectionStateRepository.connectionSnapshot(serverId, conn)
+        if (!connection.connected || !connection.matchesConfiguration) {
             onResult(false)
             return
         }
         viewModelScope.launch {
             try {
-                val success = api.replyToPermission(
-                    conn = conn,
-                    requestId = requestId,
-                    reply = reply,
-                    directory = requestDirectory(requestSessionId),
-                )
-                if (success) eventReducer.removePermission(requestSessionId, requestId)
+                if (requestSessionId == sessionId && resolvedSessionContext() == null) { onResult(false); return@launch }
+                val success = PermissionReplyGate.runIfAvailable(serverId, conn, requestSessionId, requestId) {
+                    val pending = eventReducer.pendingInteractions.value.filterIsInstance<PendingInteraction.Permission>()
+                        .firstOrNull { it.id == requestId && it.sessionId == requestSessionId } ?: return@runIfAvailable false
+                    if (connectionStateRepository.connectionSnapshot(serverId, conn) != connection) return@runIfAvailable false
+                    val acknowledged = api.replyToPermission(
+                        conn = conn,
+                        requestId = requestId,
+                        reply = reply,
+                        directory = requestDirectory(requestSessionId),
+                        workspaceId = requestWorkspace(requestSessionId),
+                    )
+                    if (acknowledged && connectionStateRepository.connectionSnapshot(serverId, conn) == connection &&
+                        pending in eventReducer.pendingInteractions.value) {
+                        eventReducer.removePermission(requestSessionId, requestId)
+                    }
+                    acknowledged
+                } ?: false
                 onResult(success)
                 if (BuildConfig.DEBUG) Log.d(TAG, "Replied to permission $requestId with $reply: $success")
             } catch (e: Exception) {
+                e.rethrowCancellation()
                 Log.e(TAG, "Failed to reply to permission", e)
                 onResult(false)
             }
@@ -1651,11 +2388,15 @@ class ChatViewModel @Inject constructor(
         }
         viewModelScope.launch {
             try {
+                if (requestSessionId == sessionId && resolvedSessionContext() == null) { onResult(false); return@launch }
+                if (eventReducer.pendingInteractions.value.none { it is PendingInteraction.Question && it.id == requestId && it.sessionId == requestSessionId }) { onResult(false); return@launch }
                 val success = api.replyToQuestion(
                     conn = conn,
                     requestId = requestId,
                     answers = answers,
                     directory = requestDirectory(requestSessionId),
+                    workspaceId = requestWorkspace(requestSessionId),
+                    sessionId = requestSessionId,
                 )
                 if (success) {
                     // Optimistically remove the question card — SSE event may arrive late or not at all
@@ -1663,6 +2404,7 @@ class ChatViewModel @Inject constructor(
                 }
                 onResult(success)
             } catch (e: Exception) {
+                e.rethrowCancellation()
                 Log.e(TAG, "Failed to reply to question $requestId: ${e.javaClass.simpleName}: ${e.message}", e)
                 onResult(false)
             }
@@ -1683,10 +2425,14 @@ class ChatViewModel @Inject constructor(
         }
         viewModelScope.launch {
             try {
+                if (requestSessionId == sessionId && resolvedSessionContext() == null) { onResult(false); return@launch }
+                if (eventReducer.pendingInteractions.value.none { it is PendingInteraction.Question && it.id == requestId && it.sessionId == requestSessionId }) { onResult(false); return@launch }
                 val success = api.rejectQuestion(
                     conn = conn,
                     requestId = requestId,
                     directory = requestDirectory(requestSessionId),
+                    workspaceId = requestWorkspace(requestSessionId),
+                    sessionId = requestSessionId,
                 )
                 if (success) {
                     // Optimistically remove the question card
@@ -1694,6 +2440,7 @@ class ChatViewModel @Inject constructor(
                 }
                 onResult(success)
             } catch (e: Exception) {
+                e.rethrowCancellation()
                 Log.e(TAG, "Failed to reject question $requestId: ${e.javaClass.simpleName}: ${e.message}", e)
                 onResult(false)
             }
@@ -1706,43 +2453,12 @@ class ChatViewModel @Inject constructor(
             ?.takeIf { it.isNotBlank() }
             ?: sessionDirectory
 
+    private fun requestWorkspace(requestSessionId: String): String? {
+        val requestSession = eventReducer.sessions.value.firstOrNull { it.id == requestSessionId }
+        return if (requestSession != null) requestSession.workspaceId else _sessionWorkspaceId.value.takeIf { requestSessionId == sessionId }
+    }
+
     // ============ Slash Command Actions ============
-
-    /** Share the current session. Returns the share URL or null on failure. */
-    fun shareSession(onResult: (String?) -> Unit) {
-        if (!isServerConnected()) {
-            onResult(null)
-            return
-        }
-        viewModelScope.launch {
-            try {
-                val session = api.shareSession(conn, sessionId)
-                val url = session.share?.url
-                if (BuildConfig.DEBUG) Log.d(TAG, "Session share completed")
-                onResult(url)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to share session", e)
-                onResult(null)
-            }
-        }
-    }
-
-    fun unshareSession(onResult: (Boolean) -> Unit) {
-        if (!isServerConnected()) {
-            onResult(false)
-            return
-        }
-        viewModelScope.launch {
-            try {
-                api.unshareSession(conn, sessionId)
-                if (BuildConfig.DEBUG) Log.d(TAG, "Unshared session $sessionId")
-                onResult(true)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to unshare session", e)
-                onResult(false)
-            }
-        }
-    }
 
     /** Compact (summarize) the current session. */
     fun compactSession(onResult: (Boolean) -> Unit) {
@@ -1772,118 +2488,66 @@ class ChatViewModel @Inject constructor(
      * Export the session as JSON directly to a file URI.
      * Streams API responses directly to the output stream to avoid OOM
      * on large sessions (messages can be 80+ MB).
-     * Shows a notification with download progress.
+     * Uses the application transfer queue and its single foreground notification.
      */
-    fun exportSession(context: android.content.Context, uri: android.net.Uri, onResult: (Boolean) -> Unit) {
-        if (!isServerConnected()) {
-            onResult(false)
-            return
-        }
-        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            val notificationManager = context.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-            val channelId = "opencode_export"
-            val notificationId = 9999
-
-            // Create notification channel
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                val channel = android.app.NotificationChannel(
-                    channelId,
-                    context.getString(R.string.menu_export_session),
-                    android.app.NotificationManager.IMPORTANCE_LOW
-                ).apply {
-                    description = context.getString(R.string.notification_export_progress)
-                    setShowBadge(false)
-                }
-                notificationManager.createNotificationChannel(channel)
-            }
-
-            val builder = androidx.core.app.NotificationCompat.Builder(context, channelId)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle(context.getString(R.string.menu_export_session))
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setProgress(0, 0, true)
-
-            try {
-                Log.d(TAG, "exportSession: streaming to $uri")
-                notificationManager.notify(notificationId, builder.build())
-
-                var lastNotifyTime = 0L
-                context.contentResolver.openOutputStream(uri)?.use { outputStream ->
-                    api.exportSessionToStream(conn, sessionId, outputStream) { bytesWritten ->
-                        val now = System.currentTimeMillis()
-                        if (now - lastNotifyTime > 500) { // throttle to 2 updates/sec
-                            lastNotifyTime = now
-                            val mb = String.format("%.1f MB", bytesWritten / 1_000_000.0)
-                            builder.setContentText(mb)
-                            notificationManager.notify(notificationId, builder.build())
-                        }
-                    }
-                }
-
-                Log.d(TAG, "exportSession: done")
-                notificationManager.cancel(notificationId)
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    onResult(true)
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to export session", e)
-                notificationManager.cancel(notificationId)
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                    onResult(false)
-                }
-            }
+    fun exportSession(context: android.content.Context, uri: android.net.Uri) {
+        val remote = globalTransfers.captureScope(serverId, conn) ?: return
+        if (globalTransfers.exportSession(transferOwnerId, remote, uri, sessionId, context.getString(R.string.menu_export_session)) == null) {
+            _error.value = appContext.getString(R.string.global_transfers_not_started)
         }
     }
 
-    /** Undo the last user message in the session, restoring its text to the input field. */
+    /** Undo the last user prompt and return it to the composer. */
     fun undoMessage(onResult: (Boolean) -> Unit) {
-        if (!isServerConnected()) {
+        val messageId = uiState.value.messages.lastOrNull { it.isRevertibleUserPrompt }?.message?.id
+        if (messageId == null) onResult(false) else revertMessage(messageId, onResult = onResult)
+    }
+
+    /** Revert to a specific user prompt and return it to the composer. */
+    fun revertMessage(messageId: String, onResult: (Boolean) -> Unit) {
+        if (!isServerConnected() || eventReducer.v2Inbox.value[messageId]?.queuedUserDelivery(sessionId) != null) {
             onResult(false)
             return
         }
+        // A staged revert can arrive over SSE before the REST call completes and hide this row.
+        // Capture it now, using only this server/session's transcript.
+        val target = uiState.value.messages.lastOrNull { it.message.id == messageId && it.message.sessionId == sessionId }
+            ?: eventReducer.subagentEvidence.value[serverId]?.let { evidence ->
+                scopedChatMessages(serverId, sessionId, evidence).firstOrNull { it.info.id == messageId }
+                    ?.let { ChatMessage(it.info, it.parts) }
+            }
+        if (target?.isRevertibleUserPrompt != true) {
+            onResult(false)
+            return
+        }
+        val configuration = connectionStateRepository.configurationRevision(serverId)
+        fun isCurrentProfile() = configuration == connectionStateRepository.configurationRevision(serverId)
         viewModelScope.launch {
             try {
-                // Find the last user message (before any existing revert point)
-                val messages = uiState.value.messages
-                val lastUser = messages.lastOrNull { it.isUser }
-                if (lastUser == null) {
+                val draft = snapshotRevertedDraft(target, appContext.cacheDir)
+                if (sessionDeleted || !isCurrentProfile() || !isServerConnected() ||
+                    eventReducer.v2Inbox.value[messageId]?.queuedUserDelivery(sessionId) != null
+                ) {
                     onResult(false)
                     return@launch
                 }
-                val revertedSession = api.revertSession(conn, sessionId, lastUser.message.id)
-                eventReducer.upsertSession(serverId, revertedSession)
-                pendingPromptRepository.remove(lastUser.message.id)
-                _pendingPrompts.value = _pendingPrompts.value.filterNot { it.messageId == lastUser.message.id }
-                if (BuildConfig.DEBUG) Log.d(TAG, "Reverted session $sessionId to message ${lastUser.message.id}")
-                // Restore the user message text to the input field
-                restoreRevertedDraft(extractRevertedDraft(lastUser))
-                onResult(true)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to revert session", e)
-                onResult(false)
-            }
-        }
-    }
-
-    /** Revert to a specific user message by ID, optionally restoring its text to the input field. */
-    fun revertMessage(messageId: String, revertedText: String? = null, onResult: (Boolean) -> Unit) {
-        if (!isServerConnected()) {
-            onResult(false)
-            return
-        }
-        viewModelScope.launch {
-            try {
                 val revertedSession = api.revertSession(conn, sessionId, messageId)
+                ensureActive()
+                if (sessionDeleted || !isCurrentProfile()) {
+                    onResult(false)
+                    return@launch
+                }
+                check(revertedSession.id == sessionId) { "Revert returned a different session" }
                 eventReducer.upsertSession(serverId, revertedSession)
-                pendingPromptRepository.remove(messageId)
+                if (_pendingPrompts.value.any { it.sessionId == sessionId && it.messageId == messageId }) {
+                    pendingPromptRepository.remove(serverId, messageId)
+                }
                 _pendingPrompts.value = _pendingPrompts.value.filterNot { it.messageId == messageId }
                 if (BuildConfig.DEBUG) Log.d(TAG, "Reverted session $sessionId to message $messageId")
-                val targetMessage = uiState.value.messages
-                    .lastOrNull { it.message.id == messageId && it.isUser }
-                val fallbackPayload = RevertedDraftPayload(text = revertedText.orEmpty())
-                restoreRevertedDraft(targetMessage?.let { extractRevertedDraft(it) } ?: fallbackPayload)
+                restoreRevertedDraft(draft)
                 onResult(true)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to revert to message $messageId", e)
                 onResult(false)
@@ -1891,28 +2555,13 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    private fun extractRevertedDraft(message: ChatMessage): RevertedDraftPayload {
-        val revertedText = message.parts
-            .filterIsInstance<Part.Text>()
-            .joinToString("\n") { it.text }
-
-        val imageUris = message.parts
-            .filterIsInstance<Part.File>()
-            .mapNotNull { part ->
-                val mime = part.mime.lowercase()
-                if (mime.startsWith("image/") && !part.url.isNullOrBlank()) part.url else null
-            }
-
-        return RevertedDraftPayload(
-            text = revertedText,
-            attachmentUris = imageUris,
-        )
-    }
-
     private fun restoreRevertedDraft(payload: RevertedDraftPayload) {
         _draftText.value = payload.text
+        _draftImageDetails.value = payload.imageDetails
         _draftAttachmentUris.value = payload.attachmentUris
+        draftAttachmentSources = emptyMap()
         _confirmedFilePaths.value = emptySet()
+        saveDraft()
         _revertedDraftEvent.tryEmit(payload)
     }
 
@@ -1930,24 +2579,6 @@ class ChatViewModel @Inject constructor(
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to unrevert session", e)
                 onResult(false)
-            }
-        }
-    }
-
-    /** Fork the current session. Returns the new session or null. */
-    fun forkSession(onResult: (Session?) -> Unit) {
-        if (!isServerConnected()) {
-            onResult(null)
-            return
-        }
-        viewModelScope.launch {
-            try {
-                val session = api.forkSession(conn, sessionId)
-                if (BuildConfig.DEBUG) Log.d(TAG, "Forked session $sessionId -> ${session.id}")
-                onResult(session)
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to fork session", e)
-                onResult(null)
             }
         }
     }
@@ -1972,25 +2603,19 @@ class ChatViewModel @Inject constructor(
 
     /** Execute a server-side command (e.g. /init, /review, MCP commands). */
     fun executeCommand(command: String, arguments: String = "", onResult: (Boolean) -> Unit) {
+        if (isObsoleteSessionSharingCommand(command) || command.removePrefix("/").trim().equals("btw", ignoreCase = true)) {
+            onResult(false)
+            return
+        }
         if (!isServerConnected()) {
             onResult(false)
             return
         }
         viewModelScope.launch {
             try {
-                if (!sessionLoaded.isCompleted) {
-                    sessionLoaded.await()
-                }
-                if (sessionDirectory.isNullOrBlank()) {
-                    loadSession()
-                }
-
+                val location = resolvedSessionContext() ?: run { onResult(false); return@launch }
                 val normalizedCommand = command.removePrefix("/").trim()
-                val effectiveDirectory = sessionDirectory
-                    ?: eventReducer.sessions.value
-                        .firstOrNull { it.id == sessionId }
-                        ?.directory
-                        ?.takeIf { it.isNotBlank() }
+                val effectiveDirectory = location.first
                 // /init: when arguments are omitted, rely on x-opencode-directory only.
                 // Passing an explicit path (absolute or ".") can lead to duplicated or
                 // malformed path text in the generated init prompt.
@@ -2060,37 +2685,15 @@ class ChatViewModel @Inject constructor(
     }
 
     fun openTerminalSession(onResult: (Boolean) -> Unit = {}) {
-        if (!isServerConnected()) {
-            onResult(false)
-            return
-        }
-        viewModelScope.launch {
-            // Wait for loadSession() to finish so sessionDirectory is populated.
-            // This prevents the race condition where the PTY is created with directory=null
-            // and then resize is attempted with the real directory.
-            sessionLoaded.await()
-            if (BuildConfig.DEBUG) Log.d(TAG, "openTerminalSession: sessionDirectory=$sessionDirectory")
-            terminalWorkspace.ensureActiveTab(cwd = sessionDirectory, directory = sessionDirectory, onResult = onResult)
-        }
+        terminal.open(onResult = onResult)
     }
 
-    fun createTerminalTab(onResult: (Boolean) -> Unit = {}) {
-        if (!isServerConnected()) {
-            onResult(false)
-            return
-        }
-        viewModelScope.launch {
-            sessionLoaded.await()
-            terminalWorkspace.createTab(cwd = sessionDirectory, directory = sessionDirectory, onResult = onResult)
-        }
+    internal fun createTerminalTab(kind: TerminalKind? = null, onResult: (Boolean) -> Unit = {}) {
+        terminal.open(newTab = true, kind = kind, onResult = onResult)
     }
 
     fun switchTerminalTab(tabId: String) {
-        terminalWorkspace.switchTab(tabId)
-    }
-
-    fun closeTerminalTab(tabId: String) {
-        terminalWorkspace.closeTab(tabId)
+        terminal.select(tabId)
     }
 
     fun recoverTerminalTab(tabId: String, onResult: (Boolean) -> Unit = {}) {
@@ -2098,33 +2701,33 @@ class ChatViewModel @Inject constructor(
             onResult(false)
             return
         }
-        terminalWorkspace.recoverTab(tabId, onResult)
+        terminal.recover(tabId, onResult)
     }
 
     fun setTerminalFontSize(fontSizeSp: Float) {
-        terminalWorkspace.setActiveFontSize(fontSizeSp)
+        terminal.setFont(fontSizeSp)
     }
 
     fun sendTerminalInput(input: String) {
         if (!isServerConnected()) return
-        terminalWorkspace.sendActiveInput(input)
+        terminal.send(input)
     }
 
     fun sendTerminalTabInput(tabId: String, input: String) {
-        if (isServerConnected()) terminalWorkspace.sendTabInput(tabId, input)
+        if (isServerConnected()) terminal.sendTo(tabId, input)
     }
 
     fun clearTerminalBuffer() {
-        terminalWorkspace.clearActiveBuffer()
+        terminal.clear()
     }
 
     fun resizeTerminal(cols: Int, rows: Int) {
         if (!isServerConnected()) return
-        terminalWorkspace.resizeActive(cols, rows)
+        terminal.resize(cols, rows)
     }
 
     fun closeTerminalSession() {
-        // Global terminal workspaces are server-scoped and survive chat screen changes.
+        terminal.hide()
     }
 
     /** Create a new session and return it. */
@@ -2135,7 +2738,8 @@ class ChatViewModel @Inject constructor(
         }
         viewModelScope.launch {
             try {
-                val session = api.createSession(conn, directory = sessionDirectory)
+                val context = resolvedSessionContext() ?: run { onResult(null); return@launch }
+                val session = api.createSession(conn, directory = context.first, workspaceId = context.second)
                 eventReducer.setSessions(serverId, listOf(session))
                 if (BuildConfig.DEBUG) Log.d(TAG, "Created new session: ${session.id}")
                 onResult(session)
@@ -2146,31 +2750,4 @@ class ChatViewModel @Inject constructor(
         }
     }
 
-    /** Connection parameters for navigation to other sessions. */
-    fun getConnectionParams(): ConnectionParams = ConnectionParams(
-        serverUrl = serverUrl,
-        username = username,
-        password = password,
-        serverName = serverName,
-        serverId = serverId
-    )
-
-    /** Get the last assistant message text for copying. */
-    fun getLastAssistantText(): String? {
-        val msgs = uiState.value.messages
-        val last = msgs.lastOrNull { it.isAssistant } ?: return null
-        return last.parts
-            .filterIsInstance<Part.Text>()
-            .joinToString("") { it.text }
-            .ifBlank { null }
-    }
 }
-
-/** Holds server connection info for navigation purposes. */
-data class ConnectionParams(
-    val serverUrl: String,
-    val username: String,
-    val password: String,
-    val serverName: String,
-    val serverId: String
-)

@@ -1,266 +1,218 @@
 package dev.minios.ocremote.ui.screens.server
 
-import com.composables.icons.lucide.*
-import dev.minios.ocremote.ui.components.backIcon
-
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
-import androidx.compose.material3.Text
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.hilt.navigation.compose.hiltViewModel
+import dev.minios.ocremote.ui.navigation.serverViewModel
+import com.composables.icons.lucide.*
 import dev.minios.ocremote.R
-import dev.minios.ocremote.ui.components.AppCardShape
 import dev.minios.ocremote.ui.components.AppPrimaryButton
-import dev.minios.ocremote.ui.components.AppSearchShape
-import dev.minios.ocremote.ui.components.appAmoledBorder
-import dev.minios.ocremote.ui.components.isAmoledTheme
+import dev.minios.ocremote.ui.components.LoadingIndicator
+import dev.minios.ocremote.ui.components.LoadingLine
 import dev.minios.ocremote.ui.components.ServerConnectionBanner
+import dev.minios.ocremote.ui.components.getProviderIconRes
+import dev.minios.ocremote.ui.components.isAmoledTheme
 
 internal fun shouldShowInitialModelLoading(
     isServerConnected: Boolean,
     isLoading: Boolean,
     hasLoadedProviders: Boolean,
-): Boolean = isServerConnected && (isLoading || !hasLoadedProviders)
+    hasModels: Boolean = false,
+): Boolean = !hasModels && isServerConnected && (isLoading || !hasLoadedProviders)
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ServerModelFilterScreen(
     onNavigateBack: () -> Unit,
     isServerConnected: Boolean = true,
     isServerConnecting: Boolean = false,
     onConnectServer: () -> Unit = {},
-    viewModel: ServerSettingsViewModel = hiltViewModel()
+    viewModel: ServerSettingsViewModel = serverViewModel(ServerSettingsViewModel.Factory::create),
 ) {
-    val uiState by viewModel.uiState.collectAsState()
-    val isAmoled = isAmoledTheme()
-    var search by remember { mutableStateOf("") }
+    val state by viewModel.uiState.collectAsState()
+    ModelFilterContent(state, isServerConnected, isServerConnecting, onNavigateBack, onConnectServer,
+        onRetry = { viewModel.loadProviders() }, onVisibility = viewModel::setModelVisible,
+        onSetAllVisible = viewModel::setAllModelsVisible)
+}
 
-    val normalized = search.trim().lowercase()
-    val filteredGroups = uiState.groups.mapNotNull { group ->
-        val models = group.models.filter {
-            normalized.isEmpty() ||
-                it.modelName.lowercase().contains(normalized) ||
-                it.modelId.lowercase().contains(normalized)
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun ModelFilterContent(
+    state: ServerSettingsUiState,
+    connected: Boolean,
+    connecting: Boolean,
+    onBack: () -> Unit,
+    onConnect: () -> Unit,
+    onRetry: () -> Unit,
+    onVisibility: (String, String, Boolean) -> Unit,
+    onSetAllVisible: ((Boolean) -> Unit)? = null,
+) {
+    var search by rememberSaveable { mutableStateOf("") }
+    val query = search.trim()
+    val hasModels = state.groups.isNotEmpty()
+    val emptyMessage = stringResource(
+        if (query.isBlank()) R.string.server_settings_empty else R.string.websearch_results_empty,
+    )
+    val filtered = remember(state.groups, query) {
+        state.groups.mapNotNull { group ->
+            if (group.providerName.contains(query, ignoreCase = true) ||
+                group.providerId.contains(query, ignoreCase = true)
+            ) group
+            else group.copy(models = group.models.filter { model ->
+                model.modelName.contains(query, ignoreCase = true) ||
+                    model.modelId.contains(query, ignoreCase = true) ||
+                    "${group.providerId}/${model.modelId}".contains(query, ignoreCase = true)
+            }).takeIf { it.models.isNotEmpty() }
         }
-        if (models.isEmpty()) return@mapNotNull null
-        group.copy(models = models)
     }
-
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(R.string.server_settings_models)) },
-                navigationIcon = {
-                    IconButton(onClick = onNavigateBack) {
-                        Icon(backIcon(), contentDescription = stringResource(R.string.back))
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
-            )
-        }
+        topBar = { ServerSettingsTopBar(stringResource(R.string.server_settings_models), onBack) },
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(padding)
-        ) {
-            if (!isServerConnected) {
-                ServerConnectionBanner(connecting = isServerConnecting, onConnect = onConnectServer)
-            }
-            Column(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-            OutlinedTextField(
-                value = search,
-                onValueChange = { search = it },
-                modifier = Modifier.fillMaxWidth(),
-                shape = AppSearchShape,
-                leadingIcon = {
-                    Icon(Lucide.Search, contentDescription = null)
-                },
-                trailingIcon = if (search.isNotEmpty()) {
-                    {
-                        IconButton(onClick = { search = "" }) {
-                            Icon(Lucide.X, contentDescription = stringResource(R.string.close))
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (!connected) ServerConnectionBanner(connecting = connecting, onConnect = onConnect)
+            Column(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = 16.dp)) {
+                ServerSettingSearch(search, { search = it }, stringResource(R.string.server_settings_search_placeholder))
+                Spacer(Modifier.height(16.dp))
+                // Master toggle: Enable all / Disable all
+                if (onSetAllVisible != null && connected && filtered.isNotEmpty()) {
+                    val allModels = filtered.flatMap { it.models }
+                    val allVisible = allModels.all { it.visible }
+                    val buttonText = if (allVisible) stringResource(R.string.server_settings_disable_all_models)
+                        else stringResource(R.string.server_settings_enable_all_models)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Button(
+                            onClick = { onSetAllVisible(!allVisible) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                            )
+                        ) {
+                            Text(
+                                text = buttonText,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
                         }
                     }
-                } else null,
-                placeholder = { Text(stringResource(R.string.server_settings_search_placeholder)) },
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surfaceContainer,
-                    unfocusedContainerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surfaceContainer,
-                    disabledContainerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surfaceContainer,
-                )
-            )
-            Spacer(Modifier.height(8.dp))
-
-            // Master toggle: Enable all / Disable all
-            if (isServerConnected && filteredGroups.isNotEmpty()) {
-                val allModels = filteredGroups.flatMap { it.models }
-                val allVisible = allModels.all { it.visible }
-                val anyVisible = allModels.any { it.visible }
-                val buttonText = if (allVisible) stringResource(R.string.server_settings_disable_all_models)
-                    else stringResource(R.string.server_settings_enable_all_models)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    Button(
-                        onClick = { viewModel.setAllModelsVisible(!allVisible) },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
-                        )
-                    ) {
-                        Text(
-                            text = buttonText,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
+                    Spacer(Modifier.height(16.dp))
                 }
-                Spacer(Modifier.height(8.dp))
-            }
-
-            when {
-                shouldShowInitialModelLoading(
-                    isServerConnected = isServerConnected,
-                    isLoading = uiState.isLoading,
-                    hasLoadedProviders = uiState.hasLoadedProviders,
-                ) -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(stringResource(R.string.loading))
-                    }
-                }
-
-                uiState.error != null -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(Lucide.TriangleAlert, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                            Spacer(Modifier.height(8.dp))
-                            Text(uiState.error ?: stringResource(R.string.server_settings_load_error))
-                            Spacer(Modifier.height(8.dp))
-                            AppPrimaryButton(
-                                onClick = { viewModel.loadProviders() },
-                                enabled = isServerConnected,
-                            ) {
+                when {
+                    shouldShowInitialModelLoading(connected, state.isLoading, state.hasLoadedProviders, hasModels) ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { LoadingIndicator() }
+                    !hasModels && state.error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Lucide.TriangleAlert, null, tint = MaterialTheme.colorScheme.error)
+                            ServerSettingNote(state.error, color = MaterialTheme.colorScheme.error)
+                            AppPrimaryButton(onClick = onRetry, enabled = connected && !state.isLoading) {
                                 Text(stringResource(R.string.retry))
                             }
                         }
                     }
-                }
-
-                filteredGroups.isEmpty() -> {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(stringResource(R.string.server_settings_empty))
-                    }
-                }
-
-                else -> {
-                    LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(filteredGroups, key = { it.providerId }) { group ->
-                            Card(
-                                shape = AppCardShape,
-                                colors = CardDefaults.cardColors(
-                                    containerColor = if (isAmoled) Color.Black else MaterialTheme.colorScheme.surfaceContainer
-                                ),
-                                border = appAmoledBorder(0.65f),
-                            ) {
-                                Column(modifier = Modifier.padding(vertical = 8.dp)) {
-                                    Text(
-                                        text = group.providerName,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                                    )
-                                    group.models.forEach { model ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 14.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = model.modelName,
-                                                    style = MaterialTheme.typography.bodyMedium
-                                                )
-                                                Text(
-                                                    text = model.modelId,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                                                )
-                                            }
-                                            Switch(
-                                                checked = model.visible,
-                                                onCheckedChange = { checked ->
-                                                    viewModel.setModelVisible(group.providerId, model.modelId, checked)
-                                                },
-                                                colors = if (isAmoled) {
-                                                    SwitchDefaults.colors(
-                                                        checkedThumbColor = MaterialTheme.colorScheme.primary,
-                                                        checkedTrackColor = Color.Black,
-                                                        checkedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
-                                                        uncheckedThumbColor = MaterialTheme.colorScheme.outline,
-                                                        uncheckedTrackColor = Color.Black,
-                                                        uncheckedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f)
-                                                    )
-                                                } else {
-                                                    SwitchDefaults.colors()
-                                                }
-                                            )
+                    filtered.isEmpty() && state.error == null && !state.isLoading ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            ServerSettingNote(emptyMessage)
+                        }
+                    else -> Column(Modifier.fillMaxSize()) {
+                        if (state.isLoading) LoadingLine(Modifier.fillMaxWidth())
+                        LazyColumn(
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(16.dp),
+                            contentPadding = PaddingValues(bottom = 16.dp),
+                        ) {
+                            state.error?.let { error ->
+                                item("catalog-error") {
+                                    Column {
+                                        ServerSettingNote(error, color = MaterialTheme.colorScheme.error)
+                                        TextButton(onClick = onRetry, enabled = connected && !state.isLoading) {
+                                            Text(stringResource(R.string.retry))
                                         }
                                     }
                                 }
+                            }
+                            if (filtered.isEmpty()) {
+                                item("catalog-empty") {
+                                    Box(Modifier.fillMaxWidth().padding(vertical = 16.dp), contentAlignment = Alignment.Center) {
+                                        ServerSettingNote(emptyMessage)
+                                    }
+                                }
+                            }
+                            items(filtered.size, key = { index -> "model-group:${filtered[index].providerId}" }) { index ->
+                                val group = filtered[index]
+                                ModelGroupCard(group, state.selectedModel, state.selectedSmallModel,
+                                    onVisibility = { model, visible -> onVisibility(group.providerId, model.modelId, visible) })
                             }
                         }
                     }
                 }
             }
-            }
+        }
+    }
+}
+
+@Composable
+private fun ModelGroupCard(
+    group: ModelGroup,
+    defaultModel: String?,
+    smallModel: String?,
+    onVisibility: (ModelToggle, Boolean) -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    val colors = if (isAmoledTheme()) SwitchDefaults.colors(
+        checkedThumbColor = MaterialTheme.colorScheme.primary, checkedTrackColor = Color.Black,
+        checkedBorderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.8f),
+        uncheckedThumbColor = MaterialTheme.colorScheme.outline, uncheckedTrackColor = Color.Black,
+        uncheckedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f),
+    ) else SwitchDefaults.colors()
+    val duplicateNames = remember(group.models) { group.models.groupingBy(ModelToggle::modelName).eachCount() }
+    ServerSettingCard {
+        ServerSettingRow(group.providerName, heading = true, leading = {
+            Image(painterResource(getProviderIconRes(group.providerId)), null, Modifier.size(22.dp),
+                colorFilter = ColorFilter.tint(MaterialTheme.colorScheme.primary))
+        })
+        group.models.forEach { model ->
+            val ref = "${group.providerId}/${model.modelId}"
+            val subtitle = listOfNotNull(
+                if (ref == defaultModel) stringResource(R.string.server_settings_defaults) else null,
+                if (ref == smallModel) stringResource(R.string.server_settings_small_model) else null,
+                model.modelId.takeIf { (duplicateNames[model.modelName] ?: 0) > 1 },
+            ).joinToString(" · ")
+            ServerSettingDivider()
+            ServerSettingRow(
+                title = model.modelName,
+                modifier = Modifier.toggleable(value = model.visible, role = Role.Switch,
+                    onValueChange = { onVisibility(model, it) }),
+                subtitle = subtitle,
+                subtitleColor = MaterialTheme.colorScheme.primary,
+                trailing = {
+                    IconButton(onClick = { clipboard.setText(AnnotatedString(model.modelName)) }) {
+                        Icon(
+                            Lucide.Copy,
+                            stringResource(R.string.server_settings_copy_model_name, model.modelName),
+                            Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = model.visible, onCheckedChange = null, colors = colors)
+                },
+            )
         }
     }
 }
