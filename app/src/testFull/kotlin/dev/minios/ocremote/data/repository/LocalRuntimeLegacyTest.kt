@@ -422,7 +422,7 @@ class LocalRuntimeLegacyTest {
             binary.setExecutable(true)
             val setup = File("../scripts/opencode-local-setup.sh").readText()
             assertEquals("Published v1.15 legacy source must remain immutable",
-                "e47692830cd624e0f7a86ca9080f168c7ee71dd8909a28338344ebc20c826cf7",
+                "ef91dbddca45ec030d64f6a9ea68aa3d5f63376c0c6af7e81146915e3fe4c659",
                 MessageDigest.getInstance("SHA-256").digest(setup.toByteArray()).joinToString("") { "%02x".format(it) })
             File(home, "opencode-local").mkdirs()
             File(home, "opencode-local/setup.sh").writeText(setup)

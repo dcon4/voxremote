@@ -18,7 +18,7 @@ class DistributionPolicyTest {
     @get:Rule val temporary = TemporaryFolder()
 
     @Test fun `flavor identity and capability defaults are consistent`() {
-        val expected = "dev.minios.ocremote" + (if (BuildConfig.IS_PLAY) ".play" else "") +
+        val expected = "com.dcon4.voxremote" + (if (BuildConfig.IS_PLAY) ".play" else "") +
             (if (BuildConfig.DEBUG) ".debug" else "")
         assertEquals(expected, BuildConfig.APPLICATION_ID)
         assertEquals(!BuildConfig.IS_PLAY, DistributionPolicy.LOCAL_RUNTIME)

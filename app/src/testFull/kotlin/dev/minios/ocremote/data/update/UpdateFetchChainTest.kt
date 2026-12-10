@@ -65,7 +65,7 @@ class UpdateFetchChainTest {
         }) { fixture ->
             val release = requireNotNull(fixture.repository.fetchUpdate())
             assertTrue(UpdatePolicy.isInstallable(release))
-            assertEquals("dev.minios.ocremote", release.packageName)
+            assertEquals("com.dcon4.voxremote", release.packageName)
             assertEquals(listOf(RICH_URL), fixture.engine.requests)
         }
     }
@@ -80,9 +80,9 @@ class UpdateFetchChainTest {
             apkAsset(digest = "\"sha256:${"g".repeat(64)}\""),
             apkAsset(digest = "\"sha256:$SHA256 extra\""),
             apkAsset(name = "app-release.apk"),
-            apkAsset(name = "oc-remote-1.14.0.apk"),
-            apkAsset(url = "https://evil.example/oc-remote-1.15.0.apk"),
-            apkAsset(url = APK_URL.replace("crim50n", "another-owner")),
+            apkAsset(name = "voxremote-1.14.0.apk"),
+            apkAsset(url = "https://evil.example/voxremote-1.15.0.apk"),
+            apkAsset(url = APK_URL.replace("dcon4", "another-owner")),
             apkAsset(url = APK_URL.replace("v1.15.0/", "v1.16.0/")),
             apkAsset(url = "$APK_URL?download=1"),
             apkAsset(state = "new"),
@@ -109,7 +109,7 @@ class UpdateFetchChainTest {
         val invalidReleases = listOf(
             releaseJson(version = "1.16.0"),
             releaseJson(tag = "v1.16.0"),
-            releaseJson(url = RELEASE_URL.replace("crim50n", "another-owner")),
+            releaseJson(url = RELEASE_URL.replace("dcon4", "another-owner")),
             releaseJson(draft = true),
             releaseJson(prerelease = true),
             "not JSON",
@@ -133,7 +133,7 @@ class UpdateFetchChainTest {
             val release = requireNotNull(fixture.repository.fetchUpdate())
             assertTrue(UpdatePolicy.isInstallable(release))
             assertEquals(32, release.versionCode)
-            assertEquals("dev.minios.ocremote", release.packageName)
+            assertEquals("com.dcon4.voxremote", release.packageName)
             assertEquals(SHA256, release.sha256)
             assertEquals(listOf(RICH_URL, RAW_URL, TAG_URL, TAG_MANIFEST_URL), fixture.engine.requests)
         }
@@ -222,7 +222,7 @@ class UpdateFetchChainTest {
             val release = requireNotNull(fixture.repository.fetchUpdate())
             assertTrue(UpdatePolicy.isInstallable(release))
             assertEquals(32, release.versionCode)
-            assertEquals("dev.minios.ocremote", release.packageName)
+            assertEquals("com.dcon4.voxremote", release.packageName)
             assertEquals(listOf(RICH_URL, RAW_URL, LATEST_URL, TAG_URL, TAG_MANIFEST_URL), fixture.engine.requests)
         }
     }
@@ -295,7 +295,7 @@ class UpdateFetchChainTest {
         val cached = AvailableUpdate(version, releaseUrl = RELEASE_URL.replace("1.15.0", version))
         withFixture(respond = { request ->
             if (request.url.toString() == tagUrl) Response(releaseJson(version = version,
-                assets = apkAsset(name = "oc-remote-$version.apk", url = APK_URL.replace("1.15.0", version))))
+                assets = apkAsset(name = "voxremote-$version.apk", url = APK_URL.replace("1.15.0", version))))
             else defaultResponse(request)
         }) { fixture ->
             val release = requireNotNull(fixture.repository.fetchUpdate(cached))
@@ -316,7 +316,7 @@ class UpdateFetchChainTest {
                 RICH_URL -> Response(status = 503)
                 RAW_URL -> Response(rawManifest(version, Int.MAX_VALUE))
                 tagUrl -> Response(releaseJson(version = version, assets = apkAsset(
-                    name = "oc-remote-$version.apk", url = APK_URL.replace("1.15.0", version),
+                    name = "voxremote-$version.apk", url = APK_URL.replace("1.15.0", version),
                 )))
                 else -> throw AssertionError("Unexpected request: ${request.url}")
             }
@@ -339,7 +339,7 @@ class UpdateFetchChainTest {
     fun `new discovery never inherits cached checksum or code from a different version`() = runBlocking {
         withFixture { fixture ->
             val cached = AvailableUpdate("1.14.0", 31, RELEASE_URL.replace("1.15.0", "1.14.0"),
-                "dev.minios.ocremote", APK_URL.replace("1.15.0", "1.14.0"), "a".repeat(64))
+                "com.dcon4.voxremote", APK_URL.replace("1.15.0", "1.14.0"), "a".repeat(64))
             val release = requireNotNull(fixture.repository.fetchUpdate(cached))
             assertEquals("1.15.0", release.versionName)
             assertEquals(32, release.versionCode)
@@ -352,7 +352,7 @@ class UpdateFetchChainTest {
     @Test
     fun `same-version conflicting manifest code does not reuse cached metadata`() = runBlocking {
         withFixture(releaseBody = releaseJson(assets = "")) { fixture ->
-            val cached = AvailableUpdate("1.15.0", 31, RELEASE_URL, "dev.minios.ocremote", APK_URL, "a".repeat(64))
+            val cached = AvailableUpdate("1.15.0", 31, RELEASE_URL, "com.dcon4.voxremote", APK_URL, "a".repeat(64))
             val release = requireNotNull(fixture.repository.fetchUpdate(cached))
             assertEquals(32, release.versionCode)
             assertNull(release.sha256)
@@ -506,21 +506,21 @@ class UpdateFetchChainTest {
 
     private fun rawManifest(version: String = "1.15.0", code: Int = 32) = """
         {"versionName":"$version","versionCode":$code,
-         "releaseUrl":"https://github.com/crim50n/oc-remote/releases/tag/v$version"}
+         "releaseUrl":"https://github.com/dcon4/voxremote/releases/tag/v$version"}
     """.trimIndent()
 
-    private fun richManifest(version: String = "1.15.0", code: Int = 32, packageName: String = "dev.minios.ocremote") = """
+    private fun richManifest(version: String = "1.15.0", code: Int = 32, packageName: String = "com.dcon4.voxremote") = """
         {"versionName":"$version","versionCode":$code,
-         "releaseUrl":"https://github.com/crim50n/oc-remote/releases/tag/v$version",
+         "releaseUrl":"https://github.com/dcon4/voxremote/releases/tag/v$version",
          "packageName":"$packageName",
-         "apkUrl":"https://github.com/crim50n/oc-remote/releases/download/v$version/oc-remote-$version.apk",
+         "apkUrl":"https://github.com/dcon4/voxremote/releases/download/v$version/voxremote-$version.apk",
          "sha256":"$SHA256"}
     """.trimIndent()
 
     private fun releaseJson(
         version: String = "1.15.0",
         tag: String = "v$version",
-        url: String = "https://github.com/crim50n/oc-remote/releases/tag/v$version",
+        url: String = "https://github.com/dcon4/voxremote/releases/tag/v$version",
         assets: String = apkAsset(),
         draft: Boolean = false,
         prerelease: Boolean = false,
@@ -530,7 +530,7 @@ class UpdateFetchChainTest {
     """.trimIndent()
 
     private fun apkAsset(
-        name: String = "oc-remote-1.15.0.apk",
+        name: String = "voxremote-1.15.0.apk",
         url: String = APK_URL,
         digest: String = "\"sha256:$SHA256\"",
         state: String = "uploaded",
@@ -570,13 +570,13 @@ class UpdateFetchChainTest {
     }
 
     private companion object {
-        const val RICH_URL = "https://github.com/crim50n/oc-remote/releases/latest/download/update.json"
-        const val RAW_URL = "https://raw.githubusercontent.com/crim50n/oc-remote/master/update.json"
-        const val LATEST_URL = "https://api.github.com/repos/crim50n/oc-remote/releases/latest"
-        const val TAG_URL = "https://api.github.com/repos/crim50n/oc-remote/releases/tags/v1.15.0"
-        const val RELEASE_URL = "https://github.com/crim50n/oc-remote/releases/tag/v1.15.0"
-        const val APK_URL = "https://github.com/crim50n/oc-remote/releases/download/v1.15.0/oc-remote-1.15.0.apk"
-        const val TAG_MANIFEST_URL = "https://github.com/crim50n/oc-remote/releases/download/v1.15.0/update.json"
+        const val RICH_URL = "https://github.com/dcon4/voxremote/releases/latest/download/update.json"
+        const val RAW_URL = "https://raw.githubusercontent.com/dcon4/voxremote/master/update.json"
+        const val LATEST_URL = "https://api.github.com/repos/dcon4/voxremote/releases/latest"
+        const val TAG_URL = "https://api.github.com/repos/dcon4/voxremote/releases/tags/v1.15.0"
+        const val RELEASE_URL = "https://github.com/dcon4/voxremote/releases/tag/v1.15.0"
+        const val APK_URL = "https://github.com/dcon4/voxremote/releases/download/v1.15.0/voxremote-1.15.0.apk"
+        const val TAG_MANIFEST_URL = "https://github.com/dcon4/voxremote/releases/download/v1.15.0/update.json"
         const val SHA256 = "4b824129773a5d298381f1d44d883e692b34ca75c5a3c9c9bda08984f9f1ffad"
         val CACHE_KEY = stringPreferencesKey("update_cached_release")
         val LAST_ATTEMPT_KEY = longPreferencesKey("update_last_attempt")

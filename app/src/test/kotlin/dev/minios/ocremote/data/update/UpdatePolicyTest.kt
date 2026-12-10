@@ -114,8 +114,8 @@ class UpdatePolicyTest {
     @Test
     fun `asset-backed metadata still requires a manifest code and rejects a foreign package`() {
         val assetBacked = AvailableUpdate(
-            "1.15.0", 32, "https://github.com/crim50n/oc-remote/releases/tag/v1.15.0",
-            apkUrl = "https://github.com/crim50n/oc-remote/releases/download/v1.15.0/oc-remote-1.15.0.apk",
+            "1.15.0", 32, "https://github.com/dcon4/voxremote/releases/tag/v1.15.0",
+            apkUrl = "https://github.com/dcon4/voxremote/releases/download/v1.15.0/voxremote-1.15.0.apk",
             sha256 = "a".repeat(64),
         )
         assertTrue(UpdatePolicy.isInstallable(assetBacked))

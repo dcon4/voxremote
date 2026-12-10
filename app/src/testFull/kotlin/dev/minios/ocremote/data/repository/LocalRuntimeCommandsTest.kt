@@ -12,7 +12,7 @@ class LocalRuntimeCommandsTest {
             assertTrue(command.contains("install --channel ${channel.argument}"))
             assertFalse(command.contains("| bash"))
             assertTrue(command.indexOf("sha256sum -c") < command.indexOf("install --channel"))
-            assertTrue(command.contains("https://raw.githubusercontent.com/crim50n/oc-remote/master/scripts/opencode-local-runtime.sh"))
+            assertTrue(command.contains("https://raw.githubusercontent.com/dcon4/voxremote/master/scripts/opencode-local-runtime.sh"))
             listOf("reinstall", "uninstall", "--clean", "--force", "latest").forEach { assertFalse(command.contains(it)) }
         }
     }
