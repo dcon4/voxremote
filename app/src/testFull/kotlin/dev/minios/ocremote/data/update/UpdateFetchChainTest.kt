@@ -571,7 +571,7 @@ class UpdateFetchChainTest {
 
     private companion object {
         const val RICH_URL = "https://github.com/dcon4/voxremote/releases/latest/download/update.json"
-        const val RAW_URL = "https://raw.githubusercontent.com/dcon4/voxremote/master/update.json"
+        const val RAW_URL = "https://raw.githubusercontent.com/dcon4/voxremote/main/update.json"
         const val LATEST_URL = "https://api.github.com/repos/dcon4/voxremote/releases/latest"
         const val TAG_URL = "https://api.github.com/repos/dcon4/voxremote/releases/tags/v1.15.0"
         const val RELEASE_URL = "https://github.com/dcon4/voxremote/releases/tag/v1.15.0"
