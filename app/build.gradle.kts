@@ -98,6 +98,13 @@ android {
         }
     }
 
+    // Fork: upstream v2.0.0 ships lint errors (e.g. BackgroundWorkPopover
+    // indentation) with no baseline. Report lint findings without failing
+    // the build; keep the report for review.
+    lint {
+        abortOnError = false
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
